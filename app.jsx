@@ -1838,10 +1838,10 @@ function frischeSortAbzug(p, stufe) {
 // Frische nach einer Spielwoche: Kosten für Einsatz (Startelf 13, Einwechslung 4; Torhüter halb), Erholung
 // 8.5 + 0.1 pro fehlendem Punkt (+ Alters- und Betreuungsbonus), pro 7 Tage. `geschont` merkt sich, wer
 // müde auf der Bank/Tribüne pausiert hat — das nimmt ihm den Frust über den Bankplatz.
-function aktualisiereFrische(squad, { startIds = new Set(), einwechselIds = new Set(), tage = 7, erholungsBonus = 0, zaehleStart = false } = {}) {
+function aktualisiereFrische(squad, { startIds = new Set(), einwechselIds = new Set(), tage = 7, erholungsBonus = 0, zaehleStart = false, belastungsFaktor = 1 } = {}) {
   return squad.map(p => {
     const vorher = p.frische ?? 100;
-    let kosten = startIds.has(p.id) ? 13 : einwechselIds.has(p.id) ? 4 : 0;
+    let kosten = (startIds.has(p.id) ? 13 : einwechselIds.has(p.id) ? 4 : 0) * belastungsFaktor;
     if (p.pos === "TW") kosten *= 0.5;
     const alter = p.alter ?? 26;
     const altersMod = alter >= 31 ? -1 : alter <= 22 ? 1.5 : 0;
@@ -2438,11 +2438,20 @@ function chronikAusDiff(prev, next, team) {
       else if (dz <= -8) eintrag("kabine", `Versprechen gebrochen: ${x.name} blieb trotz Zusage auf der Bank, seine Stimmung leidet.`);
     });
   }
+  if (!prev.vereinsMitglieder && next.vereinsMitglieder) eintrag("stadion", `Mitgliedermodell eingeführt: ${next.vereinsMitglieder.anzahl.toLocaleString("de-CH")} Mitglieder, Jahresbeitrag ${next.vereinsMitglieder.beitrag} €.`);
+  (next.vereinsMitglieder?.beschluesse || []).filter(x => !(prev.vereinsMitglieder?.beschluesse || []).some(y => y.id === x.id)).forEach(x => eintrag("stadion", x.text));
+  const iA = prev.investoren?.beteiligungen || [], iB = next.investoren?.beteiligungen || [];
+  iB.filter(x => !iA.some(y => y.id === x.id)).forEach(x => eintrag("investition", `Investor ${x.name} (${INVESTOR_TYPEN[x.typ]?.label || "Investor"}) steigt mit ${x.anteil} % ein, Kaufpreis ${chronikEuro(x.einstiegsPreis)}.`));
+  iA.filter(x => !iB.some(y => y.id === x.id)).forEach(x => eintrag("investition", `Rückkauf: Die Anteile von ${x.name} (${x.anteil} %) gehören wieder dem Verein.`));
   const fA = prev.gehaltsforderungen || [], fB = next.gehaltsforderungen || [];
-  fB.filter(f => !fA.some(g => g.id === f.id)).forEach(f => eintrag("lohn", `${f.name} fordert mehr Lohn: ${chronikEuro(f.gehalt)} statt ${chronikEuro(f.altesGehalt)} (${f.grund}).`));
+  fB.filter(f => !fA.some(g => g.id === f.id)).forEach(f => eintrag("lohn", f.variante === "verlaengerung"
+    ? `${f.name} fordert mehr Lohn gegen Verlängerung: ${chronikEuro(f.gehalt)} statt ${chronikEuro(f.altesGehalt)} bei ${f.verlaengerungJahre} Jahr(en) längerer Laufzeit (${f.grund}).`
+    : `${f.name} fordert mehr Lohn: ${chronikEuro(f.gehalt)} statt ${chronikEuro(f.altesGehalt)} (${f.grund}).`));
   fA.filter(f => !fB.some(g => g.id === f.id)).forEach(f => {
     const jetzt = b && b.find(x => x.id === f.spielerId);
-    if (jetzt && (jetzt.gehalt || 0) >= f.gehalt && f.gehalt > f.altesGehalt) eintrag("lohn", `Lohnforderung bewilligt: ${f.name} erhält ${chronikEuro(f.gehalt)} (vorher ${chronikEuro(f.altesGehalt)}).`);
+    const vorher = a && a.find(x => x.id === f.spielerId);
+    const verlaengert = jetzt && vorher && (jetzt.vertragBisSaison || 0) > (vorher.vertragBisSaison || 0);
+    if (jetzt && (jetzt.gehalt || 0) >= f.gehalt && f.gehalt > f.altesGehalt) eintrag("lohn", `Lohnforderung bewilligt: ${f.name} erhält ${chronikEuro(jetzt.gehalt)} (vorher ${chronikEuro(f.altesGehalt)})${verlaengert ? `, Vertrag verlängert bis Saison ${jetzt.vertragBisSaison}` : f.variante === "verlaengerung" ? ", ohne Verlängerung (Gegenangebot)" : ""}.`);
     else eintrag("lohn", `Lohnforderung von ${f.name} (${chronikEuro(f.gehalt)}) nicht erfüllt.`);
   });
   CHRONIK_JUGENDSTUFEN.forEach(([k, label]) => {
@@ -2530,15 +2539,35 @@ const LAENDERSPIEL_VERLETZUNG_ZUSCHLAG = 1.8;
 
 // Nur ausreichend starke Spieler werden überhaupt für ihr Land berücksichtigt — je höher das
 // Rating, desto wahrscheinlicher die Einberufung (grobe Näherung an reale Nationalmannschaftsniveaus)
+// Stärke der Nationalmannschaft (Deutschland ist hier fest gesetzt, die übrigen Nationen kommen aus den EM-/WM-Listen)
+function nationStaerkeFuerEinberufung(name) {
+  if (name === "Deutschland") return 86;
+  const n = [...WM_NATIONEN, ...EM_NATIONEN].find(x => x.name === name);
+  return n ? n.staerke : 65;
+}
+// Reiseaufwand je Herkunftsland (Müdigkeit nach der Rückkehr, Frische-Punkte)
+const NATION_REISE = {
+  Ghana: "afrika", Nigeria: "afrika", "Elfenbeinküste": "afrika", Senegal: "afrika", Mali: "afrika", Tunesien: "afrika", Marokko: "afrika",
+  USA: "uebersee", Japan: "uebersee", "Südkorea": "uebersee", Brasilien: "uebersee", Argentinien: "uebersee", Uruguay: "uebersee",
+  Kolumbien: "uebersee", Chile: "uebersee", Paraguay: "uebersee", Ecuador: "uebersee", Peru: "uebersee", Venezuela: "uebersee"
+};
+const REISE_MUEDIGKEIT = { europa: 4, afrika: 8, uebersee: 14 };
+
+// Einberufung nach Nationalität: je stärker die Nation, desto höher die Hürde (Deutschland ca. Rating 74), schwächere
+// Nationen berufen schon Spieler mit tieferem Rating ein. Ob der Spieler dann wirklich spielt, wird gleich mitgewürfelt.
 function ermittleLaenderspielEinberufungen(squad, fenster) {
   const einberufen = [];
   const neuesSquad = squad.map(p => {
-    if (p.rating < 72) return p;
-    const chance = Math.min(0.85, (p.rating - 70) / 32);
+    if (p.rating < 62) return p;
+    const nst = nationStaerkeFuerEinberufung(p.nationalitaet || "Deutschland");
+    const minRating = Math.max(66, Math.min(76, 62 + (nst - 55) * 0.4));
+    if (p.rating < minRating - 2) return p;
+    const chance = Math.max(0, Math.min(0.85, (p.rating - minRating) / 28 + 0.05));
     if (Math.random() < chance) {
+      const einsatz = Math.random() < Math.max(0.3, Math.min(0.9, 0.35 + (p.rating - minRating) / 20));
       einberufen.push({ name: p.name, nationalitaet: p.nationalitaet });
-      // Jede Einberufung zählt als (mindestens) ein Länderspiel — sichtbar im Spieler-Datenblatt.
-      return { ...p, laenderspielSperre: { bis: fenster.ende, tage: fenster.tage, fenster: fenster.name }, laenderspiele: (p.laenderspiele || 0) + 1 };
+      // Einberufung allein ist KEIN Länderspiel: Spiele zählen nur, wenn wirklich gespielt wurde (vergebeLaenderspielCaps).
+      return { ...p, laenderspielSperre: { bis: fenster.ende, tage: fenster.tage, fenster: fenster.name, einsatz } };
     }
     return p;
   });
@@ -2560,16 +2589,21 @@ function loeseLaenderspielSperrenAuf(squad, managerDivId, arztRating) {
     let zahlung = Math.round(p.laenderspielSperre.tage * proTag);
     let neueVerletzung = p.verletzung;
     let neueVerletztAufReise = false;
-    if (!p.verletzung && Math.random() < 0.05) {
+    // Verletzungsrisiko: nach einem echten Einsatz deutlich höher als als Ersatzspieler/im Training
+    const hatGespielt = !!p.laenderspielSperre.einsatz;
+    const verletzungsRisiko = hatGespielt ? (p.laenderspielSperre.tage > 12 ? 0.11 : 0.07) : 0.02;
+    const muede = Math.round((REISE_MUEDIGKEIT[NATION_REISE[p.nationalitaet] || "europa"]) * (hatGespielt ? 1 : 0.6));
+    if (!p.verletzung && Math.random() < verletzungsRisiko) {
       neueVerletzung = wuerfleVerletzung(arztRating);
       neueVerletztAufReise = true;
       zahlung = Math.round(zahlung * LAENDERSPIEL_VERLETZUNG_ZUSCHLAG);
     }
     einnahmen += zahlung;
-    rueckkehrer.push({ name: p.name, nationalitaet: p.nationalitaet, zahlung, verletzt: neueVerletztAufReise });
+    rueckkehrer.push({ name: p.name, nationalitaet: p.nationalitaet, zahlung, verletzt: neueVerletztAufReise, gespielt: hatGespielt, muede });
     return {
       ...p,
       laenderspielSperre: null,
+      frische: Math.max(30, (p.frische ?? 100) - muede),
       verletzung: neueVerletzung,
       verletzungenSaison: neueVerletztAufReise ? (p.verletzungenSaison || 0) + 1 : p.verletzungenSaison,
       form: neueVerletztAufReise ? p.form : Math.min(100, p.form + 10)
@@ -2865,17 +2899,39 @@ function generiereBeraterVerlaengerungsAngebot(squad, managerDivId, season, auss
 
 // Gehaltsforderung: Wer über Wochen stark spielt (Tore, Vorlagen, Elf des Tages, Spieler des Spieltages),
 // verlangt von sich aus mehr Geld, sobald sein Vertrag klar unter dem aktuellen Marktlohn liegt.
-function generiereGehaltsforderung(squad, managerDivId, ausschlussIds) {
+function generiereGehaltsforderung(squad, managerDivId, ausschlussIds, ctx = {}) {
+  const saison = ctx.season ?? 0, stempel = ctx.stempel || {}, sperren = ctx.sperren || {};
+  const restJahre = p => (p.vertragBisSaison ?? 999) - saison;
   const kandidaten = squad.filter(p => {
     if (p.leihspieler || p.u19 || ausschlussIds.includes(p.id) || p.rating < 60) return false;
+    if (p.vertragBisSaison == null) return false;
     const leistung = (p.tore || 0) + (p.vorlagen || 0) * 0.7 + (p.elfDesTagesAnzahl || 0) * 1.2 + (p.motmAnzahl || 0) * 1.5;
     if (leistung < 6) return false;
-    return (p.gehalt || 0) < berechneSpielerlohn(p, managerDivId) * 0.85;
+    // Realismus: Vertrag mindestens ein Jahr gelaufen, keine erneute Forderung in der Sperrzeit
+    const st = stempel[p.id];
+    if (!st || st.saison > saison - 1) return false;
+    if ((sperren[p.id] ?? -999) >= saison) return false;
+    const quote = (p.gehalt || 0) / Math.max(1, berechneSpielerlohn(p, managerDivId));
+    if (quote >= 0.85) return false;
+    // Lange Restlaufzeit: nur wenn er klar unter Wert bezahlt wird
+    if (restJahre(p) > 2 && quote >= 0.6) return false;
+    return true;
   });
   if (!kandidaten.length) return null;
   const spieler = kandidaten[Math.floor(Math.random() * kandidaten.length)];
+  // Je kürzer der Vertrag, desto eher klopft der Berater an
+  const rest = restJahre(spieler);
+  const dringlichkeit = rest <= 1 ? 1 : rest === 2 ? 0.6 : 0.4;
+  if (Math.random() > dringlichkeit) return null;
   const marktLohn = berechneSpielerlohn(spieler, managerDivId);
-  const gehalt = Math.round((marktLohn * (1 + Math.random() * 0.1)) / 100) * 100;
+  const reinerLohn = Math.round((marktLohn * (1 + Math.random() * 0.1)) / 100) * 100;
+  // Variante: Lohn gegen Verlängerung (kurze Restlaufzeit, eher ältere Spieler, nicht kurz vor dem Karriereende)
+  let pVerl = rest <= 1 ? 0.65 : rest === 2 ? 0.35 : 0;
+  if (rest <= 2 && spieler.alter >= 27) pVerl += 0.15;
+  const mitVerlaengerung = spieler.alter <= 33 && Math.random() < pVerl;
+  const verlaengerungJahre = mitVerlaengerung ? (spieler.alter >= 31 ? 1 : (Math.random() < 0.5 ? 1 : 2)) : 0;
+  // Mit Verlängerung (mehr Sicherheit) fordert er etwas weniger
+  const gehalt = mitVerlaengerung ? Math.round((reinerLohn * 0.95) / 100) * 100 : reinerLohn;
   const gruende = [];
   if ((spieler.tore || 0) >= 6) gruende.push(`${spieler.tore} Tore`);
   if ((spieler.vorlagen || 0) >= 6) gruende.push(`${spieler.vorlagen} Vorlagen`);
@@ -2884,7 +2940,10 @@ function generiereGehaltsforderung(squad, managerDivId, ausschlussIds) {
   return {
     id: `${spieler.id}-forderung-${Date.now()}`,
     spielerId: spieler.id, name: spieler.name, posName: spieler.posName, alter: spieler.alter, rating: spieler.rating,
-    altesGehalt: spieler.gehalt || 0, gehalt, grund: gruende.length ? gruende.join(", ") : "starke Leistungen", restSpieltage: 4
+    altesGehalt: spieler.gehalt || 0, gehalt, grund: gruende.length ? gruende.join(", ") : "starke Leistungen", restSpieltage: 4,
+    restJahre: rest, marktLohn,
+    variante: mitVerlaengerung ? "verlaengerung" : "lohn", verlaengerungJahre,
+    gehaltOhneVerlaengerung: reinerLohn, gegenangebotAbgelehnt: false
   };
 }
 
@@ -2960,7 +3019,7 @@ function generiereAngebotFuerGelisteten(alleDivisionen, managerDivId, managerTea
 // Aktuelle Saison für die vertragsabhängige Ablöse — wird bei jedem Render des Spielbildschirms gesetzt, damit
 // die zentrale Preisfunktion die Restlaufzeit kennt, ohne jeden Aufruf (rund 25) umzubauen.
 // Daten für die Karriereansicht im Spieler-Detail (siehe SpielerDetailModal) — wird wie PREIS_SAISON bei jedem Render des Spielbildschirms gesetzt
-let KARRIERE_DATEN = { spielerArchiv: [], chronik: [], eigeneIds: new Set(), season: null, snapshots: {}, divId: null };
+let KARRIERE_DATEN = { spielerArchiv: [], chronik: [], eigeneIds: new Set(), season: null, snapshots: {}, divId: null, jahresWahlen: [] };
 // Kurzform für enge Tabellen: 1,2 Mio / 45k / 800
 function marktwertKurz(n) {
   if (n == null) return "—";
@@ -2984,11 +3043,40 @@ function vertragsPreisFaktor(player) {
   const rest = player.vertragBisSaison - PREIS_SAISON;
   return rest <= 0 ? 0.55 : rest === 1 ? 0.8 : 1;
 }
-function berechneMarktwert(player, divisionId) {
+// Bisherige Marktwert-Formel — bleibt bewusst nur für den Vereinswert (Investoren, Kaufpreis, Rückkauf) erhalten,
+// damit die neue, steilere Spielerbewertung die Vereinsbewertung nicht mitverdreifacht.
+function berechneMarktwertAlt(player, divisionId) {
   const mult = TIER_MULTIPLIKATOR[divisionId] ?? 0.02;
+  const rufFaktor = 1 + Math.min(0.15, (player.elfDesTagesAnzahl || 0) * 0.01);
+  const ehrenFaktor = 1 + Math.min(0.2, 0.05 * ((player.ehrungenEuropa || 0) + (player.ehrungenWelt || 0)));
+  const wert = Math.pow(player.rating, 3) * mult * altersFaktor(player.alter) * rufFaktor * ehrenFaktor * vertragsPreisFaktor(player);
+  return Math.max(200, Math.round(wert / 100) * 100);
+}
+
+// Neue Marktwerte (Build 216): Bundesliga und 2. Liga wachsen exponentiell mit dem Rating (Ankerwert bei einem
+// Ankerrating, +x % je Ratingpunkt) — Topstars werden so viel teurer als gute Durchschnittsspieler. Die unteren Ligen
+// bleiben bei der bisherigen Skala, weil das Startkapital (Oberliga 100'000 €) darauf abgestimmt ist.
+const MARKTWERT_ANKER = { BL: [8000000, 80, 0.11], L2: [800000, 70, 0.10] };
+function marktwertAltersFaktor(alter) {
+  if (alter <= 28) return 1.0;
+  if (alter === 29) return 0.9;
+  if (alter === 30) return 0.8;
+  if (alter === 31) return 0.7;
+  if (alter === 32) return 0.55;
+  return 0.4;
+}
+function berechneMarktwert(player, divisionId) {
+  const anker = MARKTWERT_ANKER[divisionId];
+  const basis = anker
+    ? anker[0] * Math.exp(anker[2] * (player.rating - anker[1]))
+    : Math.pow(player.rating, 3) * (TIER_MULTIPLIKATOR[divisionId] ?? 0.02);
+  // Junge Spieler mit Potenzial über dem aktuellen Rating sind teurer (bis +60 %)
+  const potenzialFaktor = player.alter <= 23 ? 1 + Math.min(0.6, Math.max(0, ((player.potenzial ?? player.rating) - player.rating) / 10 * 0.15)) : 1;
   // Wiederholte Nominierungen für die Elf des Tages steigern den Ruf: bis zu +15% Marktwert.
   const rufFaktor = 1 + Math.min(0.15, (player.elfDesTagesAnzahl || 0) * 0.01);
-  const wert = Math.pow(player.rating, 3) * mult * altersFaktor(player.alter) * rufFaktor * vertragsPreisFaktor(player);
+  // Auszeichnungen (Spieler des Jahres Europa/Welt): +5 % je Titel, höchstens +20 %
+  const ehrenFaktor = 1 + Math.min(0.2, 0.05 * ((player.ehrungenEuropa || 0) + (player.ehrungenWelt || 0)));
+  const wert = basis * marktwertAltersFaktor(player.alter) * potenzialFaktor * rufFaktor * ehrenFaktor * vertragsPreisFaktor(player);
   return Math.max(200, Math.round(wert / 100) * 100);
 }
 
@@ -4734,7 +4822,7 @@ function berechneDarlehenRate(darlehen) {
 // Reingewinn der Saison über ALLE Ertrags- und Aufwandsposten (wie in der Buchhaltung) — Grundlage für das
 // Vorstandsziel "Bilanz positiv". Früher zählten nur Tickets, Transfers und Sponsoring gegen vier Aufwandsposten.
 function berechneSaisonSummen(f) {
-  const ertrag = (f.ertragTicketing || 0) + (f.ertragFanartikel || 0) + (f.ertragImbiss || 0) + (f.ertragTransfers || 0) + (f.ertragSponsoring || 0) + (f.ertragTV || 0) + (f.ertragEuropapokal || 0) + (f.ertragLaenderspiel || 0) + (f.ertragEvents || 0) + (f.ertragFanclub || 0);
+  const ertrag = (f.ertragTicketing || 0) + (f.ertragFanartikel || 0) + (f.ertragImbiss || 0) + (f.ertragTransfers || 0) + (f.ertragSponsoring || 0) + (f.ertragTV || 0) + (f.ertragEuropapokal || 0) + (f.ertragPokal || 0) + (f.ertragLaenderspiel || 0) + (f.ertragEvents || 0) + (f.ertragFanclub || 0);
   const aufwand = (f.aufwandGehalt || 0) + (f.aufwandMitarbeiterstab || 0) + (f.aufwandManagerlohn || 0) + (f.aufwandSpielerloehne || 0) + (f.aufwandReisen || 0) + (f.aufwandTransfers || 0) + (f.aufwandBerater || 0) + (f.aufwandFanartikel || 0) + (f.aufwandImbiss || 0) + (f.aufwandStadion || 0) + (f.aufwandStadionmiete || 0) + (f.aufwandMaterial || 0) + (f.aufwandPersonal || 0) + (f.aufwandTrainingslager || 0) + (f.aufwandJugend || 0) + (f.aufwandSicherheit || 0) + (f.aufwandBetrieb || 0) + (f.aufwandSchiedsrichter || 0) + (f.aufwandZinsen || 0) + (f.aufwandSonstiges || 0);
   return { ertrag, aufwand, ergebnis: ertrag - aufwand };
 }
@@ -6365,6 +6453,141 @@ const PRESSEKONFERENZ_FRAGEN = [
     ]
   },
   {
+    id: "pokal_amateur", bedingung: k => k.pokalAmateurGegnerAnstehend, thema: "Verein", frage: "Im DFB-Pokal wartet ein Amateurverein. Wie ernst nehmen Sie diese Aufgabe?",
+    antworten: [
+      { text: "Jeder Gegner im Pokal verdient vollen Respekt — wir spielen mit der besten Elf.", ziel: "fans", delta: 3, nebenziel: "trainer", nebendelta: 1 },
+      { text: "Wir rotieren und geben auch den Spielern aus der zweiten Reihe eine Chance.", ziel: "spieler", delta: 3, nebenziel: "fans", nebendelta: -2 },
+      { text: "Das ist eine Pflichtaufgabe, mehr nicht.", ziel: "fans", delta: -3 },
+      { text: "Für den Amateurverein ist es das Spiel des Jahres — wir wollen ihm ein faires, grosses Fest schenken.", ziel: "marke", delta: 3, nebenziel: "fans", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "pokal_sensation", bedingung: k => k.pokalPKArt === "sensation", thema: "Verein", frage: "Sensation im Pokal: Als Amateurverein haben Sie einen Profiklub eliminiert! Wie feiern Sie das?",
+    antworten: [
+      { text: "Das ist ein Märchen — dieser Abend gehört unseren Fans und der ganzen Region!", ziel: "fans", delta: 6, nebenziel: "marke", nebendelta: 3 },
+      { text: "Der Erfolg ist die Belohnung für harte Arbeit der Jungs, die sonst kaum jemand sieht.", ziel: "spieler", delta: 5, nebenziel: "trainer", nebendelta: 2 },
+      { text: "Wir bleiben auf dem Boden — am Wochenende wartet der Liga-Alltag.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: -1 },
+      { text: "Der Pokal-Coup soll helfen, dass endlich mehr Zuschauer und Sponsoren zu uns finden.", ziel: "marke", delta: 5, nebenziel: "fans", nebendelta: 1 },
+    ]
+  },
+  {
+    id: "pokal_blamage", bedingung: k => k.pokalPKArt === "blamage", thema: "Verein", frage: "Pokal-Aus gegen einen tieferklassigen Verein — eine Blamage. Wie erklären Sie das?",
+    antworten: [
+      { text: "Das ist allein meine Verantwortung — ich habe die Mannschaft nicht richtig eingestellt.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: 2 },
+      { text: "Wir haben den Gegner unterschätzt und uns zu sicher gefühlt. Das darf uns nicht passieren.", ziel: "spieler", delta: -2, nebenziel: "fans", nebendelta: 1 },
+      { text: "Der Pokal hat eigene Gesetze, der Gegner hat einen Tag erwischt.", ziel: "fans", delta: -3 },
+      { text: "Einzelne Spieler haben heute ihre Leistung nicht abgerufen — das wird Konsequenzen haben.", ziel: "spieler", delta: -5, nebenziel: "fans", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "pokal_zittersieg", bedingung: k => k.pokalPKArt === "zittersieg", thema: "Verein", frage: "Weiter nach Verlängerung oder Elfmeterschiessen — war das Glück oder Moral?",
+    antworten: [
+      { text: "Das war Moral pur: Die Mannschaft hat nie aufgegeben.", ziel: "spieler", delta: 4, nebenziel: "fans", nebendelta: 2 },
+      { text: "Wir hatten schon das nötige Quäntchen Glück, das gehört im Pokal dazu.", ziel: "fans", delta: 1 },
+      { text: "So eng darf es nicht werden — wir müssen solche Spiele früher entscheiden.", ziel: "trainer", delta: 2, nebenziel: "spieler", nebendelta: -2 },
+      { text: "Unser Torwart und die Schützen haben Nerven wie Drahtseile gezeigt.", ziel: "spieler", delta: 4, nebenziel: "marke", nebendelta: 1 },
+    ]
+  },
+  {
+    id: "pokal_halbfinale", bedingung: k => k.pokalPKArt === "halbfinale_erreicht", thema: "Verein", frage: "Das Pokal-Halbfinale ist erreicht. Wie gross ist der Traum von Berlin?",
+    antworten: [
+      { text: "Wir träumen natürlich vom Finale — aber Schritt für Schritt.", ziel: "fans", delta: 4, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Ich bremse bewusst: Die Liga hat weiterhin Vorrang.", ziel: "trainer", delta: 2, nebenziel: "fans", nebendelta: -3 },
+      { text: "Wir wollen nach Berlin und werden alles dafür tun!", ziel: "fans", delta: 5, nebenziel: "spieler", nebendelta: -1 },
+      { text: "Das Halbfinale ist schon ein Riesenerfolg für unseren Verein.", ziel: "marke", delta: 4, nebenziel: "fans", nebendelta: 1 },
+    ]
+  },
+  {
+    id: "pokal_finale_erreicht", bedingung: k => k.pokalPKArt === "finale_erreicht", thema: "Verein", frage: "Berlin ruft: Ihr Team steht im DFB-Pokalfinale! Wie bereiten Sie sich vor?",
+    antworten: [
+      { text: "Wir nehmen die Fans mit — die ganze Stadt reist nach Berlin!", ziel: "fans", delta: 6, nebenziel: "marke", nebendelta: 3 },
+      { text: "Ich lasse die Mannschaft ruhig arbeiten und schütze sie vor dem Rummel.", ziel: "spieler", delta: 4, nebenziel: "trainer", nebendelta: 2 },
+      { text: "Wir spielen auf Sieg — ein zweiter Platz interessiert uns nicht.", ziel: "fans", delta: 3, nebenziel: "spieler", nebendelta: -2 },
+      { text: "Wir geniessen das Erlebnis, aber der Fokus liegt voll auf dem Spiel.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "pokal_praemie", bedingung: k => k.pokalPKArt === "praemie", thema: "Verein", frage: "Die Pokalprämien sind eine schöne Finanzspritze für den Etat. Was passiert mit dem Geld?",
+    antworten: [
+      { text: "Das Geld fliesst in den Kader — wir wollen uns verstärken.", ziel: "spieler", delta: 3, nebenziel: "trainer", nebendelta: 2 },
+      { text: "Wir legen es zurück und sichern damit die finanzielle Stabilität des Vereins.", ziel: "marke", delta: 3, nebenziel: "fans", nebendelta: 0 },
+      { text: "Ein Teil kommt direkt den Fans und der Infrastruktur im Stadion zugute.", ziel: "fans", delta: 4, nebenziel: "marke", nebendelta: 1 },
+      { text: "Darüber spreche ich nicht — wichtig ist der sportliche Erfolg.", ziel: "fans", delta: -1 },
+    ]
+  },
+  {
+    id: "euro_grosser_gegner", bedingung: k => k.euroGrosserGegnerAnstehend, thema: "Verein", frage: "International wartet ein ganz grosser Gegner. Wie gehen Sie dieses Spiel an?",
+    antworten: [
+      { text: "Das ist die Chance, sich auf der grossen Bühne zu zeigen — wir haben nichts zu verlieren.", ziel: "fans", delta: 4, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Wir respektieren den Gegner, haben aber unsere Stärken und glauben an uns.", ziel: "trainer", delta: 3, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Realistisch gesehen sind wir Aussenseiter, alles andere wäre vermessen.", ziel: "fans", delta: -2, nebenziel: "trainer", nebendelta: 1 },
+      { text: "Für den Verein ist allein dieses Spiel schon ein Meilenstein.", ziel: "marke", delta: 4, nebenziel: "fans", nebendelta: 1 },
+    ]
+  },
+  {
+    id: "euro_grosser_abend", bedingung: k => k.euroPKArt === "grosser_abend", thema: "Verein", frage: "Ein Sieg gegen einen europäischen Schwergewichtsklub! Was bedeutet dieser Abend?",
+    antworten: [
+      { text: "Das ist ein Abend, den die Fans nie vergessen werden!", ziel: "fans", delta: 6, nebenziel: "marke", nebendelta: 3 },
+      { text: "Die Mannschaft hat taktisch und kämpferisch eine Topleistung gezeigt.", ziel: "spieler", delta: 5, nebenziel: "trainer", nebendelta: 2 },
+      { text: "Wir bleiben demütig — ein Sieg macht noch keine Saison.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: 0 },
+      { text: "Dieser Erfolg gibt dem Verein international Gewicht.", ziel: "marke", delta: 5, nebenziel: "fans", nebendelta: 1 },
+    ]
+  },
+  {
+    id: "euro_debakel", bedingung: k => k.euroPKArt === "debakel", thema: "Verein", frage: "Ein Debakel in Europa — drei Tore Rückstand oder mehr. Wie ordnen Sie das ein?",
+    antworten: [
+      { text: "Das war ein Offenbarungseid. Wir müssen alles hinterfragen, auch mich.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: 2 },
+      { text: "Gegen so einen Gegner kann das passieren — wir müssen daraus lernen.", ziel: "fans", delta: -1, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Das war eine Lehrstunde, wir sind für Europa noch nicht reif genug.", ziel: "fans", delta: -3 },
+      { text: "Ich stelle mich vor die Mannschaft — das darf nicht auf die Jungs abgewälzt werden.", ziel: "spieler", delta: 5, nebenziel: "fans", nebendelta: -2 },
+    ]
+  },
+  {
+    id: "euro_ligaphase_top8", bedingung: k => k.euroPKArt === "ligaphase_top8", thema: "Verein", frage: "Direkt ins Achtelfinale! Die Ligaphase ist ein Riesenerfolg. Wie weit kann es noch gehen?",
+    antworten: [
+      { text: "Warum sollen wir nicht bis zum Titel träumen?", ziel: "fans", delta: 5, nebenziel: "spieler", nebendelta: 1 },
+      { text: "Wir sind jetzt unter den besten Acht Europas — das spricht für sich.", ziel: "marke", delta: 5, nebenziel: "fans", nebendelta: 1 },
+      { text: "Wir bleiben realistisch und gehen Spiel für Spiel.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: -1 },
+      { text: "Der Fokus bleibt auf der Liga, Europa ist die Zugabe.", ziel: "fans", delta: -2, nebenziel: "trainer", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "euro_ligaphase_playoff", bedingung: k => k.euroPKArt === "ligaphase_playoff", thema: "Verein", frage: "Die Ligaphase endet mit der Zwischenrunde. Reicht das, oder wäre mehr drin gewesen?",
+    antworten: [
+      { text: "Wir haben es auf den letzten Metern geschafft — jetzt wollen wir den nächsten Schritt.", ziel: "fans", delta: 3, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Ich bin zufrieden, aber wir haben Punkte liegen lassen. Das müssen wir besser machen.", ziel: "trainer", delta: 3, nebenziel: "spieler", nebendelta: -1 },
+      { text: "Die Zwischenrunde ist eine zusätzliche Chance, dem Verein internationales Geld zu bringen.", ziel: "marke", delta: 3, nebenziel: "fans", nebendelta: 0 },
+      { text: "Wir haben es zittern lassen, das war nicht souverän.", ziel: "fans", delta: -2 },
+    ]
+  },
+  {
+    id: "euro_ligaphase_aus", bedingung: k => k.euroPKArt === "ligaphase_aus", thema: "Verein", frage: "Das europäische Aus kommt schon nach der Ligaphase. Wie enttäuscht sind Sie?",
+    antworten: [
+      { text: "Das ist bitter, aber die Erfahrung hilft uns für die nächsten Jahre.", ziel: "spieler", delta: 3, nebenziel: "fans", nebendelta: 1 },
+      { text: "Wir waren nicht gut genug — das muss man ehrlich sagen.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: 1 },
+      { text: "Mit dem Kader und der Doppelbelastung war mehr nicht drin.", ziel: "fans", delta: -3, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Jetzt können wir uns voll auf die Liga konzentrieren.", ziel: "fans", delta: -1, nebenziel: "trainer", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "euro_ko_weiter", bedingung: k => k.euroPKArt === "ko_weiter", thema: "Verein", frage: "Sie haben die K.o.-Runde überstanden. Wie gross ist der europäische Traum?",
+    antworten: [
+      { text: "Europa liebt Überraschungen — wir wollen weiter für sie sorgen!", ziel: "fans", delta: 5, nebenziel: "marke", nebendelta: 2 },
+      { text: "Wir schauen nicht zu weit voraus, jede Runde ist ein neues Spiel.", ziel: "trainer", delta: 3, nebenziel: "spieler", nebendelta: 1 },
+      { text: "Die Belastung ist hoch, wir müssen unseren Kader gut managen.", ziel: "spieler", delta: 3, nebenziel: "trainer", nebendelta: 1 },
+      { text: "Das spielt dem Verein auch finanziell und sportlich in die Karten.", ziel: "marke", delta: 4, nebenziel: "fans", nebendelta: 1 },
+    ]
+  },
+  {
+    id: "euro_ko_aus", bedingung: k => k.euroPKArt === "ko_aus", thema: "Verein", frage: "Das Aus in der K.o.-Runde in Europa. Was nehmen Sie aus diesem Wettbewerb mit?",
+    antworten: [
+      { text: "Wir sind stolz auf das Erreichte — der Verein hat sich international gezeigt.", ziel: "fans", delta: 4, nebenziel: "marke", nebendelta: 2 },
+      { text: "Es hat nur ein Quäntchen gefehlt. Das lässt mich nicht los.", ziel: "spieler", delta: 2, nebenziel: "fans", nebendelta: 1 },
+      { text: "Wir waren nicht auf Augenhöhe — das gilt es zu ändern.", ziel: "trainer", delta: 3, nebenziel: "fans", nebendelta: -2 },
+      { text: "Jetzt zählt alles andere: Liga und Pokal.", ziel: "fans", delta: -1, nebenziel: "trainer", nebendelta: 1 },
+    ]
+  },
+  {
     id: "verein_pokalfinale_verloren", bedingung: k => k.pokalFinaleVerlorenDieseSaison, thema: "Verein", frage: "Das Pokalfinale ist knapp verloren gegangen. Wie schwer wiegt diese Enttäuschung?",
     antworten: [
       { text: "Sehr bitter — so nah dran und dann doch mit leeren Händen dazustehen, tut weh.", ziel: "fans", delta: 2 },
@@ -6506,6 +6729,96 @@ const PRESSEKONFERENZ_FRAGEN = [
       { text: "Er kennt den Verein, das erleichtert die Eingewöhnung. Sportlich muss er sich aber trotzdem beweisen.", ziel: "spieler", delta: 3 },
       { text: "Für uns war er schlicht die beste verfügbare Lösung auf dieser Position.", ziel: "fans", delta: 0 },
       { text: "Dass wir ihn erst abgeben und dann teurer zurückholen, war eben kein Meisterstück.", ziel: "fans", delta: -3, nebenziel: "marke", nebendelta: -1 },
+    ]
+  },
+  {
+    id: "lohn_forderung_offen", bedingung: k => k.lohnForderungOffen, thema: "Spieler", frage: "Ein Spieler soll mehr Geld fordern, weil er stark spielt und unter Wert bezahlt wird. Wie gehen Sie damit um?",
+    antworten: [
+      { text: "Leistung muss sich lohnen. Wir setzen uns zusammen und suchen eine faire Lösung.", ziel: "spieler", delta: 3 },
+      { text: "Gespräche sind selbstverständlich, entschieden wird aber nach der Gesamtlage im Kader.", ziel: "spieler", delta: 1 },
+      { text: "Verträge gelten. Wer mehr will, muss das erst mit Leistung über längere Zeit belegen.", ziel: "spieler", delta: -3 },
+      { text: "Forderungen über die Presse sind für uns der falsche Weg, das klären wir intern.", ziel: "spieler", delta: -1, nebenziel: "trainer", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "lohn_verlaengerung_angebot", bedingung: k => k.lohnVerlaengerungOffen, thema: "Spieler", frage: "Ein Spieler möchte laut Berichten länger bleiben, verlangt dafür aber mehr Lohn. Ist das für den Verein attraktiv?",
+    antworten: [
+      { text: "Wenn ein Leistungsträger seine Zukunft bei uns sieht, ist das das beste Zeichen, das wir bekommen können.", ziel: "fans", delta: 4, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Wir prüfen das nüchtern: Laufzeit und Lohn müssen zusammen zur Kaderplanung passen.", ziel: "fans", delta: 1 },
+      { text: "Sein Wunsch nach mehr Geld ist verständlich, aber nicht das, was uns im Moment am meisten beschäftigt.", ziel: "fans", delta: -2, nebenziel: "spieler", nebendelta: -2 },
+      { text: "Wir planen auch ohne ihn. Kein Spieler ist grösser als der Verein.", ziel: "fans", delta: -3, nebenziel: "marke", nebendelta: -1 },
+    ]
+  },
+  {
+    id: "lohn_streit_wechselwunsch", bedingung: k => k.lohnStreitWechselwunsch, thema: "Spieler", frage: "Nach dem Streit ums Gehalt soll ein Spieler einen Wechsel erwägen und es liegt ein Angebot vor. Stimmt das?",
+    antworten: [
+      { text: "Wir sprechen offen miteinander. Ich bin überzeugt, dass wir eine Lösung finden, mit der alle leben können.", ziel: "fans", delta: 3, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Angebote gibt es für gute Spieler immer. Entscheidend ist, was er selbst will.", ziel: "fans", delta: 1 },
+      { text: "Wer wechseln will, den halten wir nicht fest, wenn die Ablöse stimmt.", ziel: "fans", delta: -2, nebenziel: "spieler", nebendelta: -2 },
+      { text: "Das ist Sache zwischen mir, dem Spieler und seinem Berater, nicht der Presse.", ziel: "fans", delta: 0 },
+    ]
+  },
+  {
+    id: "lohn_praezedenzfall", bedingung: k => k.lohnForderungKuerzlichErfuellt, thema: "Spieler", frage: "Sie haben einem Spieler kürzlich mehr Lohn zugestanden. Fürchten Sie, dass jetzt alle mehr Geld fordern?",
+    antworten: [
+      { text: "Nein. Wer Leistung bringt und unter Wert bezahlt wird, wird fair behandelt — das gilt für alle gleich.", ziel: "spieler", delta: 3 },
+      { text: "Das haben wir im Griff. Jeder Fall wird einzeln betrachtet.", ziel: "spieler", delta: 1 },
+      { text: "Natürlich entsteht dadurch Erwartungsdruck in der Kabine, damit müssen wir umgehen.", ziel: "spieler", delta: -2 },
+      { text: "Wenn alle mehr wollen, müssen sie erst liefern. Wir sind kein Selbstbedienungsladen.", ziel: "spieler", delta: -4, nebenziel: "trainer", nebendelta: 2 },
+    ]
+  },
+  {
+    id: "investor_einstieg", bedingung: k => k.investorEinstiegKuerzlich, thema: "Verein", frage: "Ein Investor ist beim Verein eingestiegen. Verkaufen Sie den Verein aus?",
+    antworten: [
+      { text: "Nein. Der Verein bleibt in der Hand seiner Mitglieder, die Stimmenmehrheit liegt nach wie vor bei uns.", ziel: "fans", delta: 3, nebenziel: "marke", nebendelta: 1 },
+      { text: "Wir brauchen frisches Kapital, um sportlich wettbewerbsfähig zu bleiben. Das ist heute normal.", ziel: "fans", delta: 0, nebenziel: "marke", nebendelta: 2 },
+      { text: "Der Investor bringt Geld und Know-how. Wer das schlecht findet, soll sagen, woher sonst das Geld kommen soll.", ziel: "fans", delta: -3, nebenziel: "marke", nebendelta: 1 },
+      { text: "Über Details der Vereinbarung spreche ich nicht, das gehört nicht in die Öffentlichkeit.", ziel: "fans", delta: -2 },
+    ]
+  },
+  {
+    id: "investor_protest", bedingung: k => k.investorProtestAktiv, thema: "Fans", frage: "Fans protestieren im Stadion gegen den Einstieg des Investors. Haben Sie Verständnis?",
+    antworten: [
+      { text: "Absolut. Die Skepsis ist verständlich, wir nehmen sie ernst und suchen das Gespräch mit den Fanvertretern.", ziel: "fans", delta: 4 },
+      { text: "Protest gehört zum Fussball, wir bleiben bei unserer Entscheidung.", ziel: "fans", delta: 0 },
+      { text: "Die Mannschaft braucht jetzt Rückendeckung, nicht Banner.", ziel: "fans", delta: -3, nebenziel: "spieler", nebendelta: 2 },
+      { text: "Wer so protestiert, hat die wirtschaftliche Lage des Vereins nicht verstanden.", ziel: "fans", delta: -5, nebenziel: "marke", nebendelta: -2 },
+    ]
+  },
+  {
+    id: "investor_vorhanden", bedingung: k => k.investorBeteiligt, thema: "Verein", frage: "Wie viel Einfluss hat Ihr Investor tatsächlich auf die sportliche Ausrichtung des Vereins?",
+    antworten: [
+      { text: "Keinen auf Transfers oder Aufstellung. Er erwartet Erfolg und bekommt eine Dividende, das ist alles.", ziel: "fans", delta: 3, nebenziel: "trainer", nebendelta: 2 },
+      { text: "Wir informieren ihn regelmässig über unsere Planung, entschieden wird aber bei uns.", ziel: "fans", delta: 1 },
+      { text: "Natürlich sprechen wir über Ziele. Wer investiert, möchte eine Perspektive.", ziel: "fans", delta: -1, nebenziel: "trainer", nebendelta: -2 },
+      { text: "Wir lassen uns keine Vorschriften machen — weder vom Investor noch von der Presse.", ziel: "fans", delta: -2, nebenziel: "marke", nebendelta: -1 },
+    ]
+  },
+  {
+    id: "mitglieder_versammlung", bedingung: k => k.mgVersammlungOffen, thema: "Verein", frage: "Die Jahreshauptversammlung steht an und die Mitglieder haben Anträge gestellt. Wie sehr nehmen Sie deren Mitsprache ernst?",
+    antworten: [
+      { text: "Der Verein gehört seinen Mitgliedern. Ihre Anträge werden ernsthaft geprüft, nicht abgenickt.", ziel: "fans", delta: 4, nebenziel: "marke", nebendelta: 1 },
+      { text: "Wir hören zu, aber wirtschaftlich müssen wir verantwortungsvoll bleiben.", ziel: "fans", delta: 1 },
+      { text: "Anträge sind schön und gut, entscheiden muss am Ende die sportliche und kaufmännische Leitung.", ziel: "fans", delta: -3 },
+      { text: "Wer Verantwortung will, soll sie auch tragen. Mitreden ist einfach, bezahlen schwerer.", ziel: "fans", delta: -5, nebenziel: "marke", nebendelta: -1 },
+    ]
+  },
+  {
+    id: "mitglieder_beitrag", bedingung: k => k.mgBeitragHoch, thema: "Fans", frage: "Der Mitgliedsbeitrag gilt als hoch. Rechtfertigen Sie ihn?",
+    antworten: [
+      { text: "Wir investieren jeden Euro in Mannschaft, Jugend und Stadion. Mitglieder sehen, wohin ihr Geld fliesst.", ziel: "fans", delta: 1 },
+      { text: "Ein fairer Beitrag sichert die Unabhängigkeit des Vereins. Wir prüfen aber laufend, ob er noch passt.", ziel: "fans", delta: 2 },
+      { text: "Wer mehr Qualität will, muss auch bereit sein, dafür zu zahlen.", ziel: "fans", delta: -3 },
+      { text: "Das ist angemessen. Im Vergleich mit anderen Vereinen sind wir noch günstig.", ziel: "fans", delta: -1 },
+    ]
+  },
+  {
+    id: "mitglieder_meilenstein", bedingung: k => k.mgMeilenstein, thema: "Fans", frage: "Der Verein hat einen neuen Mitgliederrekord. Was bedeutet Ihnen das?",
+    antworten: [
+      { text: "Das ist das schönste Kompliment: Menschen identifizieren sich mit diesem Verein und stehen hinter ihm.", ziel: "fans", delta: 5, nebenziel: "marke", nebendelta: 2 },
+      { text: "Eine tolle Entwicklung, die wir mit Leistung bestätigen müssen.", ziel: "fans", delta: 3 },
+      { text: "Mitglieder zählen ist das eine, Titel das andere.", ziel: "fans", delta: -1 },
+      { text: "Zahlen sind für mich zweitrangig, mir geht es um das nächste Spiel.", ziel: "fans", delta: -2 },
     ]
   },
   {
@@ -6673,7 +6986,7 @@ function berechnePressekonferenzEffekte(antworten) {
 // naechsterSpieltag) und lässt nur Fragen zu, deren Bedingung gerade wirklich zutrifft — sonst könnte
 // z.B. nach Verletzungen gefragt werden, obwohl noch gar keine passiert sind. Fragen ohne besondere
 // Bedingung (bedingung: () => true) sind immer im Topf, als verlässliche Grundmenge.
-const PK_EREIGNIS_IDS = ["verein_titel_saison", "verein_pokalsieg", "verein_europapokalsieg", "verein_torschuetzenkoenig", "verein_wm_em_sieg", "verein_wm_em_final_verloren", "verein_aufstieg", "verein_abstieg", "verein_pokalfinale_verloren", "verein_europapokalfinale_verloren"];
+const PK_EREIGNIS_IDS = ["investor_einstieg", "lohn_streit_wechselwunsch", "verein_titel_saison", "verein_pokalsieg", "verein_europapokalsieg", "verein_torschuetzenkoenig", "verein_wm_em_sieg", "verein_wm_em_final_verloren", "verein_aufstieg", "verein_abstieg", "verein_pokalfinale_verloren", "verein_europapokalfinale_verloren", "pokal_sensation", "pokal_blamage", "pokal_halbfinale", "pokal_finale_erreicht", "euro_debakel", "euro_ligaphase_top8", "euro_ligaphase_playoff", "euro_ligaphase_aus", "euro_ko_weiter", "euro_ko_aus"];
 function waehlePressekonferenzFragen(rng, kontext, bereitsGestelltIds = [], nurEreignisse = false) {
   const fragenPool = PRESSEKONFERENZ_FRAGEN.filter(f => (!f.bedingung || f.bedingung(kontext)) && !bereitsGestelltIds.includes(f.id) && (!nurEreignisse || PK_EREIGNIS_IDS.includes(f.id)));
   const journalistenPool = [...JOURNALISTEN_POOL];
@@ -7486,7 +7799,7 @@ function erstelleSaisonRueckblick({ platz, anzahlTeams, tabellenzeile, spielHist
   const zhSpiele = zuschauerAusSpielHistorie(spielHistorie);
   const zh = zhSpiele.length >= zhStadion.length ? zhSpiele : zhStadion;
   const rekord = zh.length ? zh.reduce((m, h) => (h.zuschauer || 0) > (m.zuschauer || 0) ? h : m, zh[0]) : null;
-  const ertrag = ["ertragTicketing", "ertragFanartikel", "ertragImbiss", "ertragTransfers", "ertragSponsoring", "ertragTV", "ertragEuropapokal", "ertragLaenderspiel", "ertragEvents", "ertragFanclub"].reduce((t, k) => t + (finanzen[k] || 0), 0);
+  const ertrag = ["ertragTicketing", "ertragFanartikel", "ertragImbiss", "ertragTransfers", "ertragSponsoring", "ertragTV", "ertragEuropapokal", "ertragPokal", "ertragLaenderspiel", "ertragEvents", "ertragFanclub"].reduce((t, k) => t + (finanzen[k] || 0), 0);
   const aufwand = ["aufwandGehalt", "aufwandMitarbeiterstab", "aufwandManagerlohn", "aufwandSpielerloehne", "aufwandReisen", "aufwandTransfers", "aufwandBerater", "aufwandFanartikel", "aufwandImbiss", "aufwandStadion", "aufwandMaterial", "aufwandPersonal", "aufwandTrainingslager", "aufwandJugend"].reduce((t, k) => t + (finanzen[k] || 0), 0);
   return {
     platz, anzahlTeams, aufgestiegen: !!aufgestiegen, abgestiegen: !!abgestiegen,
@@ -7520,7 +7833,7 @@ function generiereJahresbericht(kontext) {
 
   const ertragGesamt = (finanzen.ertragTicketing || 0) + (finanzen.ertragFanartikel || 0) + (finanzen.ertragImbiss || 0)
     + (finanzen.ertragTransfers || 0) + (finanzen.ertragSponsoring || 0) + (finanzen.ertragTV || 0)
-    + (finanzen.ertragEuropapokal || 0) + (finanzen.ertragLaenderspiel || 0) + (finanzen.ertragEvents || 0) + (finanzen.ertragFanclub || 0);
+    + (finanzen.ertragEuropapokal || 0) + (finanzen.ertragPokal || 0) + (finanzen.ertragLaenderspiel || 0) + (finanzen.ertragEvents || 0) + (finanzen.ertragFanclub || 0);
   const aufwandGesamt = (finanzen.aufwandGehalt || 0) + (finanzen.aufwandMitarbeiterstab || 0) + (finanzen.aufwandManagerlohn || 0) + (finanzen.aufwandSpielerloehne || 0)
     + (finanzen.aufwandReisen || 0) + (finanzen.aufwandTransfers || 0) + (finanzen.aufwandBerater || 0) + (finanzen.aufwandFanartikel || 0)
     + (finanzen.aufwandImbiss || 0) + (finanzen.aufwandStadion || 0) + (finanzen.aufwandMaterial || 0) + (finanzen.aufwandPersonal || 0) + (finanzen.aufwandTrainingslager || 0) + (finanzen.aufwandJugend || 0) + (finanzen.aufwandSicherheit || 0) + (finanzen.aufwandBetrieb || 0) + (finanzen.aufwandSchiedsrichter || 0) + (finanzen.aufwandZinsen || 0) + (finanzen.aufwandSonstiges || 0);
@@ -7815,6 +8128,20 @@ const SPONSOR_FIRMEN = [
   "Eulenstein Verlag", "Wachholder Destillerie", "Rotdorn Gartencenter", "Föhrenberg Sportartikel"
 ];
 
+// Umstrittene Sponsoren (frei erfunden): zahlen deutlich mehr, die Fans reagieren aber mit Protest
+const SPONSOR_UMSTRITTEN = ["Goldkrone Sportwetten", "Fortuna Spielbank", "Eisenfaust Rüstungstechnik", "Kohlberg Kraftwerke", "Nordstern Kreditvermittlung"];
+const SPONSOR_UMSTRITTEN_GRUND = { "Goldkrone Sportwetten": "Glücksspiel", "Fortuna Spielbank": "Glücksspiel", "Eisenfaust Rüstungstechnik": "Rüstungsindustrie", "Kohlberg Kraftwerke": "Kohle-Energie", "Nordstern Kreditvermittlung": "Kleinkredite" };
+function sponsorProtestAnwenden(cs, kandidat, staerke, bezeichnung) {
+  if (!kandidat?.umstritten) return {};
+  const vm = cs.vereinsMitglieder;
+  const inv0 = cs.investoren || { beteiligungen: [], angebote: [], sperreBis: -1, protest: null, letzteAnfrage: null };
+  return {
+    // Mehrwöchiger Protest (Banner und Sprechchöre an einigen Spieltagen) — läuft über dasselbe Protestfeld wie bei Investoren
+    investoren: !inv0.protest || (inv0.protest.staerke || 0) <= staerke ? { ...inv0, protest: { name: kandidat.firma, staerke, rest: 6, art: "sponsor" } } : inv0,
+    fanclub: { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) - staerke)) },
+    vereinsMitglieder: vm ? { ...vm, stimmung: Math.max(0, vm.stimmung - staerke * 3), beschluesse: [...(vm.beschluesse || []), { id: `sponsor-${bezeichnung}-${cs.season}`, saison: cs.season, text: `${bezeichnung} ${kandidat.firma} ist umstritten: Fans und Mitglieder protestieren.` }].slice(-12) } : vm
+  };
+}
 // Kalibriert an echten Trikotsponsor-Beträgen: Bundesliga meist 3-9 Mio € (Spanne 2-13 Mio), 2. Liga
 // 1.5-4.5 Mio €, 3. Liga Ø ~540 Tsd € (Spanne 250 Tsd-1.8 Mio), Oberliga vereinzelt hohe 4-/niedrige 5-stellige Beträge.
 const TRIKOT_BEREICH = { BL: [1500000, 9000000], L2: [1500000, 4500000], L3: [250000, 1800000], RL: [126500, 912500], OL: [3000, 25000] };
@@ -7880,11 +8207,11 @@ const EURO_VEREINE_CL = [
   "Sevilla FC", "Olympique Marseille", "Olympique Lyon", "Union Saint-Gilloise", "Galatasaray Istanbul",
   "Fenerbahce Istanbul", "Sparta Prag", "Slavia Prag", "Roter Stern Belgrad", "Dinamo Zagreb", "Bodø/Glimt",
   "Torino FC", "Newcastle United", "Aston Villa", "Brighton & Hove Albion", "RC Lens", "AS Monaco",
-  "Valencia CF", "Athletic Bilbao", "Hertha BSC", "Standard Lüttich",
+  "Valencia CF", "Athletic Bilbao", "Standard Lüttich",
   "Club Brügge KV", "Malmö FF", "FC Kopenhagen", "AEK Athen", "Qarabağ Agdam", "Real Zaragoza"
 ];
 const EURO_VEREINE_EL = [
-  "Real Sociedad", "Real Betis", "AS Rom", "Lazio Rom", "Fiorentina", "Wolfsburg",
+  "Real Sociedad", "Real Betis", "AS Rom", "Lazio Rom", "Fiorentina",
   "West Ham United", "Tottenham Hotspur", "Manchester United", "Rangers Glasgow", "Sporting Braga",
   "LOSC Lille", "OGC Nizza", "Stade Rennes", "Molde FK", "Ferencváros Budapest", "RSC Anderlecht", "KRC Genk",
   "Slovan Bratislava", "LASK Linz", "Legia Warschau", "PAOK Thessaloniki", "Olympiakos Piräus", "Panathinaikos Athen",
@@ -7905,21 +8232,59 @@ const EURO_VEREINE_ECL = [
 ];
 const EURO_VEREINE = { CL: EURO_VEREINE_CL, EL: EURO_VEREINE_EL, ECL: EURO_VEREINE_ECL };
 
-function generiereEuroGegner(wettbewerb, anzahl, staerkeBereich, saltBasis, genutztExtern = null) {
+// Jeder Klub hat eine feste Grundstärke (grobe Schätzwerte, keine offiziellen Werte): die Pools sind
+// ungefähr nach Stärke geordnet, die Stärke ergibt sich aus der Position innerhalb der Spanne des
+// Wettbewerbs. Pro Saison kommt nur eine kleine Tagesform-Streuung dazu.
+function euroKlubGrundStaerke(wettbewerb, name) {
+  const liste = EURO_VEREINE[wettbewerb] || [];
+  const i = liste.indexOf(name);
+  const [lo, hi] = EURO_STAERKE_BEREICH[wettbewerb];
+  if (i < 0) return Math.round((lo + hi) / 2);
+  return Math.round(hi - (i / Math.max(1, liste.length - 1)) * (hi - lo));
+}
+
+// Zieht `anzahl` Klubs. topAnteil < 1 bevorzugt die stärksten Klubs (spätere K.o.-Runden).
+function generiereEuroGegner(wettbewerb, anzahl, staerkeBereich, saltBasis, genutztExtern = null, topAnteil = 1) {
   const rng = rngFor(`euro|${wettbewerb}|${saltBasis}`);
   const gegner = [];
   const genutzt = genutztExtern || new Set();
-  const pool = [...EURO_VEREINE[wettbewerb]].sort(() => rng() - 0.5);
-  let poolIndex = 0;
   for (let i = 0; i < anzahl; i++) {
-    while (poolIndex < pool.length && genutzt.has(pool[poolIndex])) poolIndex++;
-    const name = poolIndex < pool.length ? pool[poolIndex] : `Sporting ${1900 + Math.floor(rng() * 125)}`;
-    poolIndex++;
+    const frei = EURO_VEREINE[wettbewerb].filter(n => !genutzt.has(n)).sort((x, y) => euroKlubGrundStaerke(wettbewerb, y) - euroKlubGrundStaerke(wettbewerb, x));
+    let name, rating;
+    if (frei.length) {
+      const grenze = Math.max(1, Math.min(frei.length, Math.max(3, Math.ceil(frei.length * topAnteil))));
+      name = frei[Math.floor(rng() * grenze)];
+      rating = Math.max(35, Math.min(99, euroKlubGrundStaerke(wettbewerb, name) + Math.round((rng() - 0.5) * 4)));
+    } else {
+      name = `Sporting ${1900 + Math.floor(rng() * 125)}`;
+      rating = staerkeBereich[0] + Math.round(rng() * (staerkeBereich[1] - staerkeBereich[0]));
+    }
     genutzt.add(name);
-    const rating = staerkeBereich[0] + Math.round(rng() * (staerkeBereich[1] - staerkeBereich[0]));
     gegner.push({ name, rating, heim: i % 2 === 0 });
   }
   return gegner;
+}
+
+// Ligaphase wie real mit Töpfen: die Klubs werden nach Stärke in Töpfe geteilt (CL/EL 4 Töpfe, ECL 3),
+// aus jedem Topf kommen zwei Gegner (einmal Heim-, einmal Auswärtsspiel). Reihenfolge der Spiele gemischt.
+function generiereLigaphasenGegner(wettbewerb, spiele, saltBasis, genutzt) {
+  const rng = rngFor(`euro-pots|${wettbewerb}|${saltBasis}`);
+  const toepfe = Math.max(1, Math.floor(spiele / 2));
+  const frei = EURO_VEREINE[wettbewerb].filter(n => !genutzt.has(n)).sort((x, y) => euroKlubGrundStaerke(wettbewerb, y) - euroKlubGrundStaerke(wettbewerb, x));
+  const groesse = Math.max(2, Math.ceil(frei.length / toepfe));
+  const liste = [];
+  for (let t = 0; t < toepfe; t++) {
+    const topf = frei.slice(t * groesse, (t + 1) * groesse);
+    for (let k = 0; k < 2 && topf.length; k++) {
+      const name = topf.splice(Math.floor(rng() * topf.length), 1)[0];
+      genutzt.add(name);
+      liste.push({ name, rating: Math.max(35, Math.min(99, euroKlubGrundStaerke(wettbewerb, name) + Math.round((rng() - 0.5) * 4))), heim: k === 0 });
+    }
+  }
+  // Fehlende Plätze (kleiner Pool): mit Fallback auffüllen
+  if (liste.length < spiele) generiereEuroGegner(wettbewerb, spiele - liste.length, EURO_STAERKE_BEREICH[wettbewerb], `fb|${saltBasis}`, genutzt).forEach((g, i) => liste.push({ ...g, heim: (liste.length + i) % 2 === 0 }));
+  for (let i = liste.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [liste[i], liste[j]] = [liste[j], liste[i]]; }
+  return liste.slice(0, spiele);
 }
 
 const EURO_STAERKE_BEREICH = { CL: [76, 97], EL: [66, 88], ECL: [56, 80] };
@@ -7927,29 +8292,45 @@ const EURO_STAERKE_BEREICH = { CL: [76, 97], EL: [66, 88], ECL: [56, 80] };
 // Reale Qualifikationsregel: BL 1-4 -> Champions League, Platz 5 -> Europa League, Platz 6 -> Conference
 // League. Der DFB-Pokalsieger bekommt zusätzlich einen Europa-League-Platz, falls er sich nicht schon
 // über die Liga qualifiziert hat — sonst bleibt es bei den sechs Basisplätzen.
-function ermittleEuropapokalQualifikation(blTabelle, pokalsieger) {
-  const quali = {};
-  blTabelle.slice(0, 4).forEach(t => { quali[t.name] = "CL"; });
-  if (blTabelle[4]) quali[blTabelle[4].name] = "EL";
-  if (blTabelle[5]) quali[blTabelle[5].name] = "ECL";
-  if (pokalsieger && !quali[pokalsieger]) quali[pokalsieger] = "EL";
-  return quali;
+function ermittleEuropapokalQualifikation(blTabelle, pokalsieger, titelverteidiger = null) {
+  const quali = {}, grund = {};
+  const rang = { CL: 3, EL: 2, ECL: 1 };
+  const setze = (name, w, g) => { if (!quali[name] || rang[w] > rang[quali[name]]) { quali[name] = w; grund[name] = g; } };
+  blTabelle.slice(0, 4).forEach((t, i) => setze(t.name, "CL", `Bundesliga Platz ${i + 1}`));
+  if (blTabelle[4]) setze(blTabelle[4].name, "EL", "Bundesliga Platz 5");
+  if (blTabelle[5]) setze(blTabelle[5].name, "ECL", "Bundesliga Platz 6");
+  if (pokalsieger) {
+    if (!quali[pokalsieger]) setze(pokalsieger, "EL", "DFB-Pokalsieger");
+    else {
+      // Pokalsieger schon über die Liga qualifiziert: der frei werdende Platz geht an den nächsten Verein der Tabelle (Conference League)
+      const idx = blTabelle.findIndex(t => !quali[t.name]);
+      if (idx >= 0) setze(blTabelle[idx].name, "ECL", `Bundesliga Platz ${idx + 1} (Platz des Pokalsiegers weitergegeben)`);
+    }
+  }
+  // Titelverteidiger: Sieger CL und Europa League spielen wieder Champions League, der Conference-League-Sieger Europa League
+  if (titelverteidiger) setze(titelverteidiger.name, titelverteidiger.quali, titelverteidiger.grund);
+  return { quali, grund };
 }
 
-function initialerEuropapokal(wettbewerb, season, teamName = null, salt = 0) {
+function initialerEuropapokal(wettbewerb, season, teamName = null, salt = 0, deutscheTeams = []) {
   const genutzteNamen = new Set();
   // Sicherheitsnetz: der eigene Vereinsname darf niemals als "Gegner" oder Restfeld-Teilnehmer
   // generiert werden — sonst würde man sich selbst als KI-Team in der eigenen Rangliste wiederfinden.
   if (teamName) genutzteNamen.add(teamName);
+  // Keine Klubs aus den deutschen Ligen des Spiels als europäische Gegner (z.B. Hertha, Wolfsburg)
+  LIGA_DEFS.forEach(l => (l.teams || []).forEach(t => genutzteNamen.add(t)));
   // Echter Zufalls-Salt bei jeder Europapokal-Qualifikation — sonst hing der komplette Spielplan (alle
   // 8 Ligaphasen-Gegner UND alle 35 Restfeld-Teilnehmer) nur von der Saisonzahl ab, unabhängig vom
   // eigenen Verein oder der Karriere: exakt dieselben Gegner bei jeder Saison 27, jede Karriere.
-  const gegner = generiereEuroGegner(wettbewerb, EURO_LIGAPHASE_SPIELE[wettbewerb], EURO_STAERKE_BEREICH[wettbewerb], `s${season}|${salt}`, genutzteNamen);
+  const gegner = generiereLigaphasenGegner(wettbewerb, EURO_LIGAPHASE_SPIELE[wettbewerb], `s${season}|${salt}`, genutzteNamen);
   // Restfeld: die übrigen 35 Teilnehmer der Ligaphase (36 insgesamt bei CL/EL/ECL, wie real) — sie
   // bekommen eigene Stärkewerte und sammeln parallel zum Manager eigene, plausible Ergebnisse, damit
   // eine echte Rangliste unter allen 36 Klubs entsteht statt nur der eigenen Einzelwerte.
-  const restfeld = generiereEuroGegner(wettbewerb, 35, EURO_STAERKE_BEREICH[wettbewerb], `feld-s${season}|${salt}`, genutzteNamen)
-    .map(t => ({ name: t.name, rating: t.rating, sp: 0, s: 0, u: 0, n: 0, tore: 0, gegentore: 0, pkt: 0 }));
+  const restfeld = [
+    ...deutscheTeams.map(t => ({ name: t.name, rating: t.rating, deutsch: true, sp: 0, s: 0, u: 0, n: 0, tore: 0, gegentore: 0, pkt: 0 })),
+    ...generiereEuroGegner(wettbewerb, 35 - deutscheTeams.length, EURO_STAERKE_BEREICH[wettbewerb], `feld-s${season}|${salt}`, genutzteNamen)
+      .map(t => ({ name: t.name, rating: t.rating, sp: 0, s: 0, u: 0, n: 0, tore: 0, gegentore: 0, pkt: 0 }))
+  ];
   return {
     wettbewerb,
     phase: "ligaphase",
@@ -8478,10 +8859,11 @@ function istBundestrainerAngebotBerechtigt(cs, managerDivId) {
 // Nach den Ligaphasenspielen: oberes Drittel direkt Achtelfinale (Plätze 1-8), mittleres Drittel
 // Zwischenrunde (Plätze 9-24), unteres Drittel ausgeschieden (Plätze 25-36) — die Schwellen skalieren
 // proportional zur tatsächlichen Anzahl Ligaphasenspiele (8 bei CL/EL, 6 bei der Conference League).
-function bestimmeLigaphasenErgebnis(punkte, wettbewerb = "CL") {
-  const maxPunkte = EURO_LIGAPHASE_SPIELE[wettbewerb] * 3;
-  if (punkte >= Math.round(maxPunkte * (2 / 3))) return "achtelfinale";
-  if (punkte >= Math.round(maxPunkte / 3)) return "playoff";
+// Wie im echten Wettbewerb entscheidet der Platz in der 36er-Rangliste: 1-8 direkt ins Achtelfinale,
+// 9-24 Zwischenrunde, ab Platz 25 ausgeschieden.
+function bestimmeLigaphasenErgebnis(platz) {
+  if (platz <= 8) return "achtelfinale";
+  if (platz <= 24) return "playoff";
   return "ausgeschieden";
 }
 
@@ -8529,6 +8911,12 @@ function generateSponsorKandidaten(divisionId, season, salt = 0, markenwert = MA
     const laufzeit = 1 + Math.floor(rng() * 3); // 1-3 Jahre
     const betragProJahr = Math.round((bereich[0] + rng() * (bereich[1] - bereich[0])) * markenwertFaktor / 500) * 500;
     kandidaten.push({ id: `${firma}-${salt}-${i}`, firma, betragProJahr, laufzeit });
+  }
+  // Manchmal drängt sich ein umstrittener Geldgeber auf: deutlich höheres Angebot, aber Proteste der Fans
+  if (rng() < 0.4) {
+    const u = SPONSOR_UMSTRITTEN[Math.floor(rng() * SPONSOR_UMSTRITTEN.length)];
+    const letzter = kandidaten[kandidaten.length - 1];
+    kandidaten[kandidaten.length - 1] = { id: `${u}-${salt}-u`, firma: u, betragProJahr: Math.round(letzter.betragProJahr * 1.3 / 500) * 500, laufzeit: letzter.laufzeit, umstritten: true, grund: SPONSOR_UMSTRITTEN_GRUND[u] };
   }
   return kandidaten.sort((a, b) => b.betragProJahr - a.betragProJahr);
 }
@@ -8881,7 +9269,8 @@ function wendeEreignisseAn(squad, ereignisse, istLigaSpiel = false) {
       elfmeterTore: (p.elfmeterTore || 0) + z.elfmeterTore,
       eckballTore: (p.eckballTore || 0) + z.eckballTore,
       freistossTore: (p.freistossTore || 0) + z.freistossTore,
-      ligaTore: (p.ligaTore || 0) + (istLigaSpiel ? z.tore : 0)
+      ligaTore: (p.ligaTore || 0) + (istLigaSpiel ? z.tore : 0),
+      ligaVorlagen: (p.ligaVorlagen || 0) + (istLigaSpiel ? z.vorlagen : 0)
     };
   });
 }
@@ -8892,17 +9281,44 @@ function wendeEreignisseAn(squad, ereignisse, istLigaSpiel = false) {
 // WICHTIG: läuft immer direkt nach wendeEreignisseAn (siehe wendeEreignisseUndKartenAn) — eine
 // eventuell VORHANDENE Sperre wurde durch das Nichtaufstellen in diesem Spiel bereits "abgesessen"
 // und wird hier automatisch gelöscht, sofern nicht im selben Spiel gleich eine neue Sperre entsteht.
-function verarbeiteKartenSperren(squad, ereignisse) {
+function verarbeiteKartenSperren(squad, ereignisse, wb = "liga") {
   const gelbIds = new Set(ereignisse.gelbeSpieler.map(p => p.id));
   const rotId = ereignisse.rotSpieler?.id || null;
+  // Wie im echten Fussball zählen Gelbe Karten und Sperren je Wettbewerb getrennt: Liga und DFB-Pokal
+  // sperren bei der 5. (10., ...) Gelben Karte, der Europapokal schon bei der 3., 5. und 7.
+  const schwelle = n => wb === "euro" ? (n === 3 || n === 5 || n === 7) : (n > 0 && n % 5 === 0);
   return squad.map(p => {
-    const neueSperre = p.id === rotId || (gelbIds.has(p.id) && (p.gelb || 0) > 0 && (p.gelb || 0) % 5 === 0);
-    return p.kartenSperre !== neueSperre ? { ...p, kartenSperre: neueSperre } : p;
+    const hatSperreHier = p.sperreWb ? !!p.sperreWb[wb] : (wb === "liga" && !!p.kartenSperre);
+    if (!gelbIds.has(p.id) && p.id !== rotId && !hatSperreHier) return p;
+    const gelbWb = { liga: 0, pokal: 0, euro: 0, ...(p.gelbWb || {}) };
+    const sperreWb = { liga: false, pokal: false, euro: false, ...(p.sperreWb || (p.kartenSperre ? { liga: true } : {})) };
+    if (gelbIds.has(p.id)) gelbWb[wb] += 1;
+    // Eine vorhandene Sperre in diesem Wettbewerb ist durch das Nichtaufstellen abgesessen; neue Sperre nur bei Rot oder Gelb-Schwelle
+    sperreWb[wb] = p.id === rotId || (gelbIds.has(p.id) && schwelle(gelbWb[wb]));
+    return { ...p, gelbWb, sperreWb, kartenSperre: sperreWb.liga || sperreWb.pokal || sperreWb.euro };
   });
 }
 
-function wendeEreignisseUndKartenAn(squad, ereignisse, istLigaSpiel = false) {
-  return verarbeiteKartenSperren(wendeEreignisseAn(squad, ereignisse, istLigaSpiel), ereignisse);
+// Sicht auf einen Kader für den nächsten Wettbewerb: gesperrt ist nur, wer in GENAU diesem Wettbewerb gesperrt ist
+function squadFuerWettbewerb(squad, wb) {
+  return squad.map(p => {
+    const b = p.sperreWb ? !!p.sperreWb[wb] : !!p.kartenSperre;
+    return b === !!p.kartenSperre ? p : { ...p, kartenSperre: b };
+  });
+}
+function divisionMitSperreFuer(division, wb) {
+  const squads = {};
+  Object.entries(division.squads).forEach(([t, sq]) => { squads[t] = squadFuerWettbewerb(sq, wb); });
+  return { ...division, squads };
+}
+function divisionenMitSperreFuer(divs, wb) {
+  const neu = { ...divs };
+  Object.keys(neu).forEach(id => { if (neu[id] && neu[id].squads) neu[id] = divisionMitSperreFuer(neu[id], wb); });
+  return neu;
+}
+
+function wendeEreignisseUndKartenAn(squad, ereignisse, istLigaSpiel = false, wb = "liga") {
+  return verarbeiteKartenSperren(wendeEreignisseAn(squad, ereignisse, istLigaSpiel), ereignisse, wb);
 }
 
 // Ein Gegenspieler kann jetzt ebenfalls Spieler des Tages werden — aber NUR über eigene Tore/Vorlagen,
@@ -8985,6 +9401,17 @@ function ermittleTorschuetzenkoenig(division) {
   return bester;
 }
 
+// Vorlagenkönig der Liga: zählt wie der Torschützenkönig nur Ligaspiele (ligaVorlagen)
+function ermittleVorlagenkoenig(division) {
+  let bester = null;
+  Object.entries(division.squads).forEach(([team, squad]) => {
+    squad.forEach(p => {
+      if ((p.ligaVorlagen || 0) > 0 && (!bester || p.ligaVorlagen > bester.vorlagen)) bester = { name: p.name, team, vorlagen: p.ligaVorlagen };
+    });
+  });
+  return bester;
+}
+
 // Aktuelle Torschützenliste der ganzen Liga (Top 5) — Momentaufnahme direkt nach einem Spieltag,
 // nicht erst am Saisonende wie die vollständige Saisonauswertung. Ebenfalls nur ligaTore, s.o.
 function ermittleAktuelleTorschuetzenliste(division, n = 5) {
@@ -9051,7 +9478,7 @@ function bestimmePokalHeimrecht(alleDivisionen, teamA, teamB) {
 
 // paarungen sind bereits [heim, gast]-orientiert (aus der Auslosung). freilos ist jetzt immer ein
 // Array (auch bei 0 oder 1 Einträgen) — einheitlicher Typ statt manchmal null/manchmal ein String.
-function simulierePokalRunde(alleDivisionen, paarungen, freilos, bonusMap = {}) {
+function simulierePokalRunde(alleDivisionen, paarungen, freilos, bonusMap = {}, neutral = false) {
   const ergebnisse = [];
   const sieger = [];
   paarungen.forEach(([heim, gast]) => {
@@ -9061,18 +9488,27 @@ function simulierePokalRunde(alleDivisionen, paarungen, freilos, bonusMap = {}) 
     // Manager-Beteiligung, wer verletzt oder gesperrt ist (siehe waehleStartelf) — vorher wurde für
     // alle Pokal-Paarungen ausser der eigenen der komplette Kader ohne Rücksicht auf Verfügbarkeit
     // gewertet.
-    const sHeim = berechneOptimierteStaerke(alleDivisionen[divHeim].squads[heim], true) + 3 + (bonusMap[heim] || 0);
+    const sHeim = berechneOptimierteStaerke(alleDivisionen[divHeim].squads[heim], true) + (neutral ? 0 : 3) + (bonusMap[heim] || 0);
     const sGast = berechneOptimierteStaerke(alleDivisionen[divGast].squads[gast], false) + (bonusMap[gast] || 0);
-    const { heim: tHeim, gast: tGast, heimRot, gastRot } = simulateMatch(sHeim, sGast);
-    let elfmeter = null;
+    const roh = simulateMatch(sHeim, sGast);
+    let tHeim = roh.heim, tGast = roh.gast;
+    const { heimRot, gastRot } = roh;
+    let elfmeter = null, verlaengerung = false;
     let gewinner;
+    if (tHeim === tGast) {
+      // Verlängerung (30 Minuten): jedes Tor eines zweiten Spielverlaufs fällt nur mit 1/3 Wahrscheinlichkeit
+      verlaengerung = true;
+      const et = simulateMatch(sHeim, sGast);
+      for (let i = 0; i < et.heim; i++) if (Math.random() < 1 / 3) tHeim++;
+      for (let i = 0; i < et.gast; i++) if (Math.random() < 1 / 3) tGast++;
+    }
     if (tHeim === tGast) {
       elfmeter = Math.random() < 0.5 + (sHeim - sGast) / 100 ? heim : gast;
       gewinner = elfmeter;
     } else {
       gewinner = tHeim > tGast ? heim : gast;
     }
-    ergebnisse.push({ heim, gast, tHeim, tGast, elfmeter, gewinner, heimRot, gastRot });
+    ergebnisse.push({ heim, gast, tHeim, tGast, elfmeter, verlaengerung, gewinner, heimRot, gastRot });
     sieger.push(gewinner);
   });
   if (freilos && freilos.length) sieger.push(...freilos);
@@ -9089,7 +9525,7 @@ function pokalRundenName(teilnehmerVorRunde) {
 
 function leereSaisonFinanzen() {
   return {
-    ertragTicketing: 0, ertragFanartikel: 0, ertragImbiss: 0, ertragTransfers: 0, ertragSponsoring: 0, ertragTV: 0, ertragEuropapokal: 0, ertragLaenderspiel: 0, ertragEvents: 0, ertragFanclub: 0, investitionen: 0, darlehenAufnahme: 0, darlehenTilgung: 0,
+    ertragTicketing: 0, ertragFanartikel: 0, ertragImbiss: 0, ertragTransfers: 0, ertragSponsoring: 0, ertragTV: 0, ertragEuropapokal: 0, ertragPokal: 0, ertragLaenderspiel: 0, ertragEvents: 0, ertragFanclub: 0, investitionen: 0, darlehenAufnahme: 0, darlehenTilgung: 0,
     aufwandGehalt: 0, aufwandMitarbeiterstab: 0, aufwandManagerlohn: 0, aufwandSpielerloehne: 0, aufwandReisen: 0, aufwandTransfers: 0, aufwandBerater: 0, aufwandFanartikel: 0, aufwandImbiss: 0, aufwandStadion: 0, aufwandStadionmiete: 0, aufwandMaterial: 0, aufwandPersonal: 0, aufwandTrainingslager: 0, aufwandJugend: 0, aufwandSicherheit: 0, aufwandBetrieb: 0, aufwandSchiedsrichter: 0, aufwandZinsen: 0, aufwandSonstiges: 0
   };
 }
@@ -9098,7 +9534,23 @@ function leereSaisonFinanzen() {
 // der Manager selbst spielt) — 1. Runde ist bereits vor Saisonbeginn ausgelost, spielbar ab BL-Spieltag 5.
 // Die Folgerunden werden an diesen BL-Spieltagen ausgelost; das Finale fällt exakt auf Spieltag 34,
 // direkt im Anschluss an den letzten Bundesliga-Spieltag — wie beim echten DFB-Pokal.
-const POKAL_TRIGGER_SPIELTAGE = [10, 15, 20, 25, 30, 34];
+// 64 Teilnehmer = 6 Runden: 1. Runde (Spieltag 5), 2. Runde (10), Achtelfinale (17, vor der Winterpause),
+// Viertelfinale (24), Halbfinale (30), Finale (34).
+const POKAL_TRIGGER_SPIELTAGE = [10, 17, 24, 30, 34];
+// Prämien des DFB für die Saison 2025/26 (Quelle: Medienberichte): Teilnahme an der 1. Runde, danach
+// jeweils beim Einzug in die nächste Runde, im Finale 4,32 Mio. für den Sieger und 2,88 Mio. für den Finalisten.
+// DFL-Supercup: Prämien sind eine grobe Schätzung (keine offiziellen Werte)
+const SUPERCUP_PRAEMIE = { sieger: 400000, verlierer: 200000 };
+const POKAL_PRAEMIE = { teilnahme: 211886, "2. Runde": 423772, Achtelfinale: 847544, Viertelfinale: 1695088, Halbfinale: 3390175, sieger: 4320000, finalist: 2880000 };
+function pokalKlasse(divId) { const i = LIGA_DEFS.findIndex(l => l.id === divId); return i < 0 ? 0 : i + 1; }
+function pokalPraemieFuerSpiel(rundenLabel, gewonnen) {
+  let p = rundenLabel === "1. Runde" ? POKAL_PRAEMIE.teilnahme : 0;
+  const naechste = { "1. Runde": "2. Runde", "2. Runde": "Achtelfinale", Achtelfinale: "Viertelfinale", Viertelfinale: "Halbfinale" }[rundenLabel];
+  if (gewonnen && naechste) p += POKAL_PRAEMIE[naechste];
+  if (rundenLabel === "Halbfinale" && gewonnen) p += 0;
+  if (rundenLabel === "Finale") p += gewonnen ? POKAL_PRAEMIE.sieger : POKAL_PRAEMIE.finalist;
+  return p;
+}
 
 /* =========================================================================
    TESTSPIELE — je 2 vor der Saison und in der Winterpause, der Trainer testet
@@ -9106,12 +9558,34 @@ const POKAL_TRIGGER_SPIELTAGE = [10, 15, 20, 25, 30, 34];
    werden sollten. Zählen nicht für Tabelle/Statistik, keine Bonuswirkung.
    ========================================================================= */
 
-function generiereTestspiele(division, managerTeam, anzahl) {
+function generiereTestspiele(division, managerTeam, anzahl, alleDivisionen = null) {
   const gegnerPool = division.teams.filter(t => t !== managerTeam);
   const spiele = [];
+  const tierIds = ["BL", "L2", "L3", "RL", "OL"];
+  const eigenesTier = alleDivisionen ? tierIds.findIndex(id => alleDivisionen[id] && alleDivisionen[id].teams.includes(managerTeam)) : -1;
+  const genutzteAuslaender = new Set();
+  const zufall = arr => arr[Math.floor(Math.random() * arr.length)];
   for (let i = 0; i < anzahl && gegnerPool.length; i++) {
-    const gegner = gegnerPool[Math.floor(Math.random() * gegnerPool.length)];
-    spiele.push({ id: `test-${Date.now()}-${i}-${Math.floor(Math.random() * 10000)}`, gegner, ergebnis: null, schwachstelle: null, sortBasis: division.matchday });
+    const gegner = zufall(gegnerPool);
+    // Wählbare Gegner: Ligakonkurrent (Standard), Amateurverein aus tieferer Liga, ab der 2. Liga ein Auslandsklub
+    const optionen = [{ art: "liga", gegner, heim: true }];
+    if (alleDivisionen && eigenesTier >= 0) {
+      const tiefer = tierIds.slice(eigenesTier + 1).filter(id => alleDivisionen[id]);
+      if (tiefer.length) {
+        const pool = alleDivisionen[tiefer[Math.min(1, tiefer.length - 1)]].teams.filter(t => t !== managerTeam);
+        if (pool.length) optionen.push({ art: "amateur", gegner: zufall(pool), heim: true });
+      }
+      if (eigenesTier <= 1) {
+        const poolName = eigenesTier === 0 ? "EL" : "ECL";
+        const frei = EURO_VEREINE[poolName].filter(n => !genutzteAuslaender.has(n));
+        if (frei.length) {
+          const name = zufall(frei);
+          genutzteAuslaender.add(name);
+          optionen.push({ art: "ausland", gegner: name, rating: euroKlubGrundStaerke(poolName, name), heim: Math.random() < 0.5 });
+        }
+      }
+    }
+    spiele.push({ id: `test-${Date.now()}-${i}-${Math.floor(Math.random() * 10000)}`, gegner, art: "liga", heim: true, optionen, ergebnis: null, schwachstelle: null, sortBasis: division.matchday });
   }
   return spiele;
 }
@@ -9169,9 +9643,9 @@ function analysiereKaderLuecke(squad) {
 
 // Simuliert ein einzelnes Testspiel — der Trainer übernimmt das selbst, kein Manager-Bonus,
 // keine Auswirkung auf Statistiken/Entwicklung. Liefert Ergebnis + Trainer-Einschätzung.
-function simuliereTestspiel(eigenesSquad, gegnerSquad, eigeneFormation = null) {
+function simuliereTestspiel(eigenesSquad, gegnerSquad, eigeneFormation = null, gegnerStaerke = null) {
   const sHeim = teamStrength(eigenesSquad);
-  const sGast = teamStrength(gegnerSquad);
+  const sGast = gegnerSquad ? teamStrength(gegnerSquad) : (gegnerStaerke || 60);
   const { heim: tHeim, gast: tGast, heimRot } = simulateMatch(sHeim, sGast);
   // Auch im Testspiel zählen Tore/Vorlagen/Karten fürs eigene Team — bislang wurde hier nur das
   // Team-Ergebnis simuliert, keine Einzelspielerdaten (analog zur früheren Europapokal-Lücke). Nur
@@ -9179,22 +9653,42 @@ function simuliereTestspiel(eigenesSquad, gegnerSquad, eigeneFormation = null) {
   // ganze Kader — sonst könnte ein gar nicht eingesetzter Spieler eine Karte bekommen.
   const spielerkreis = eigeneFormation ? (() => { const { elf, bank } = waehleStartelf(eigenesSquad, eigeneFormation); return [...elf, ...waehleEinwechslungen(bank)]; })() : eigenesSquad;
   const ereignisse = simuliereEreignisse(spielerkreis, tHeim, null, heimRot);
-  const neuesSquad = wendeEreignisseUndKartenAn(eigenesSquad, ereignisse);
+  // Freundschaftsspiele: Karten bleiben ohne Folgen (keine Sperre, keine Gelb-Zählung) — nur Tore/Vorlagen werden verbucht
+  const neuesSquad = wendeEreignisseAn(eigenesSquad, { ...ereignisse, gelbeSpieler: [], rotSpieler: null });
   // Der Testspiel-Gegner hat einen echten Kader (anders als der abstrakte Europapokal-Gegner) — auch
   // seine Tore/Vorlagen werden simuliert, damit ein Gegenspieler "Spieler des Tages" werden kann
   // (siehe bestimmeSpielerDesSpieltages).
-  const gegnerEreignisse = simuliereEreignisse(gegnerSquad, tGast);
+  const gegnerEreignisse = gegnerSquad ? simuliereEreignisse(gegnerSquad, tGast) : { torSpieler: [], vorlagenSpieler: [], gelbeSpieler: [], rotSpieler: null };
   return { tHeim, tGast, schwachstelle: analysiereKaderLuecke(eigenesSquad), neuesSquad, ereignisse, gegnerEreignisse };
 }
 
-function initialerPokal(alleDivisionen) {
-  // Die 1. Runde wird schon vor dem Saisonstart ausgelost (bekannt), aber wie in der Realität
-  // erst nach einigen Ligaspieltagen ausgetragen (spielbarAb).
-  const teams = alleTeamsAusAllenDivisionen(alleDivisionen);
-  // Genug Freilose für Runde 1, damit ab Runde 2 immer eine saubere Zweierpotenz übrig bleibt
-  // (z.B. 90 Teams -> 38 Freilose -> 64 Teams für Runde 2 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1).
-  const anzahlFreilose = naechstePotenzVonZwei(teams.length) - teams.length;
-  const { paarungen, freilos } = erzeugePokalPaarungen(teams, alleDivisionen, anzahlFreilose);
+function initialerPokal(alleDivisionen, managerTeam = null) {
+  // Wie im echten DFB-Pokal 64 Teilnehmer: alle Vereine der Bundesliga und 2. Bundesliga, die vier
+  // stärksten Drittligisten und 24 Amateurvereine (Landespokal-Qualifikanten, hier ausgelost) — ohne Freilose.
+  // Der eigene Verein ist immer dabei (bei Amateurvereinen gilt er als qualifiziert).
+  const staerke = t => { const d = findeTeamDivision(alleDivisionen, t); return d ? teamStrength(alleDivisionen[d].squads[t]) : 0; };
+  const profis = [...(alleDivisionen.BL?.teams || []), ...(alleDivisionen.L2?.teams || [])];
+  const dritte = [...(alleDivisionen.L3?.teams || [])].sort((a, b) => staerke(b) - staerke(a));
+  const topDritte = dritte.slice(0, 4);
+  const amateurPool = [...dritte.slice(4), ...(alleDivisionen.RL?.teams || []), ...(alleDivisionen.OL?.teams || [])];
+  const gemischt = a => { const x = [...a]; for (let i = x.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [x[i], x[j]] = [x[j], x[i]]; } return x; };
+  const amateurPlaetze = Math.max(0, 64 - profis.length - topDritte.length);
+  const managerIstAmateur = managerTeam && amateurPool.includes(managerTeam);
+  const amateure = [...(managerIstAmateur ? [managerTeam] : []), ...gemischt(amateurPool.filter(t => t !== managerTeam)).slice(0, Math.max(0, amateurPlaetze - (managerIstAmateur ? 1 : 0)))];
+  const profiGruppe = [...profis, ...topDritte];
+  const teams = [...profiGruppe, ...amateure];
+  if (teams.length !== 64) {
+    // Unvollständige Ligen (ungewöhnlicher Spielstand): bisheriges Verfahren mit Freilosen bis zur nächsten Zweierpotenz
+    const alle = alleTeamsAusAllenDivisionen(alleDivisionen);
+    const { paarungen: pa, freilos: fl } = erzeugePokalPaarungen(alle, alleDivisionen, naechstePotenzVonZwei(alle.length) - alle.length);
+    return { runde: 1, rundenLabel: "1. Runde", teams: alle, sieger: null, managerAusgeschieden: false, letztesErgebnis: null, verlauf: [], ausgeloseRunde: { paarungen: pa, freilos: fl, rundenLabel: "1. Runde", spielbarAb: 5 } };
+  }
+  // 1. Runde: jeder Amateurverein bekommt einen Profi zugelost, die übrigen Profis spielen untereinander
+  const profiMischung = gemischt(profiGruppe);
+  const paarungen = [];
+  gemischt(amateure).forEach(am => { const pr = profiMischung.shift(); if (pr) paarungen.push(bestimmePokalHeimrecht(alleDivisionen, am, pr)); });
+  for (let i = 0; i + 1 < profiMischung.length; i += 2) paarungen.push(bestimmePokalHeimrecht(alleDivisionen, profiMischung[i], profiMischung[i + 1]));
+  const freilos = profiMischung.length % 2 === 1 ? [profiMischung[profiMischung.length - 1]] : [];
   return {
     runde: 1,
     rundenLabel: "1. Runde",
@@ -9203,7 +9697,7 @@ function initialerPokal(alleDivisionen) {
     managerAusgeschieden: false,
     letztesErgebnis: null,
     verlauf: [],
-    ausgeloseRunde: { paarungen, freilos, rundenLabel: "1. Runde", spielbarAb: 5 }
+    ausgeloseRunde: { paarungen: gemischt(paarungen), freilos, rundenLabel: "1. Runde", spielbarAb: 5 }
   };
 }
 
@@ -9373,7 +9867,8 @@ const TAB_GRUPPEN = [
     { id: "marketing", label: "Marketingabteilung", icon: Radio },
     { id: "fanshop", label: "Fanshop", icon: ShoppingBag },
     { id: "verpflegung", label: "Verpflegung", icon: Coffee },
-    { id: "buchhaltung", label: "Buchhaltung", icon: Wallet }
+    { id: "buchhaltung", label: "Buchhaltung", icon: Wallet },
+    { id: "investoren", label: "Investoren", icon: Landmark }
   ]},
   { id: "jugendabteilung", label: "Jugendabteilung", icon: Sprout, tabs: [
     { id: "jugend-investition", label: "Übersicht", icon: Sprout },
@@ -9391,6 +9886,7 @@ const TAB_GRUPPEN = [
     { id: "vereinsinfos", label: "Vereinsinfos", icon: Newspaper },
     { id: "vorstand", label: "Vorstand & Presse", icon: Megaphone },
     { id: "fanclub", label: "Fanclub", icon: Heart },
+    { id: "mitglieder", label: "Mitglieder", icon: Users },
     { id: "regeln", label: "Spielregeln", icon: BookOpen }
   ]}
 ];
@@ -9567,6 +10063,385 @@ function ermittleSaisonStatistiken(division) {
     desJahres,
     spielerDesJahres
   };
+}
+
+
+/* =========================================================================
+   SPIELER DES JAHRES — Europa & Weltfussballer
+   Am Saisonende wird je eine Wahl durchgeführt. Punkte aus vier Quellen:
+   Liga (Jahreswertung, nach Liga-Niveau gewichtet), Titel (Meister/Pokal),
+   Europapokal (Abschneiden des Vereins, anteilig nach Rolle im Team) und
+   WM/EM (Abschneiden der Nation, nur Kaderspieler). Ein knapper Vorsprung
+   (< 8 %) lässt auch Platz 2/3 gewinnen. ARCHITEKTUR-HINWEIS: Europapokal-
+   Ergebnisse anderer Vereine und andere Nationen bei WM/EM werden im Spiel
+   nicht simuliert — sie werden hier nach Stärke geschätzt; nur der eigene
+   Verein (Europapokal) bzw. Deutschland unter dem Bundestrainer haben echte Ergebnisse.
+   ========================================================================= */
+const JW_RATING_GEWICHT = { TW: 0.9, IV: 0.75, AV: 0.65, ZM: 0.58, OM: 0.5, ST: 0.5 };
+const JW_TIER_FAKTOR = { BL: 1, L2: 0.6 };
+const JW_MIN_SPIELE = 12;
+const JW_EURO_PUNKTE = { Sieger: 40, Finale: 28, Halbfinale: 20, Viertelfinale: 14, Achtelfinale: 9, Zwischenrunde: 6, Ligaphase: 4 };
+const JW_EURO_FAKTOR = { CL: 1, EL: 0.65, ECL: 0.45 };
+const JW_TURNIER_PUNKTE = { Sieger: 45, Finale: 32, Halbfinale: 24, Viertelfinale: 16, Achtelfinale: 9, Gruppenphase: 4, "Nicht qualifiziert": 0 };
+const JW_TURNIER_SLOTS = ["Sieger", "Finale", "Halbfinale", "Halbfinale", "Viertelfinale", "Viertelfinale", "Viertelfinale", "Viertelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale"];
+const JW_TITEL = { europa: "Spieler des Jahres Europa", welt: "Weltfussballer" };
+
+function jwEuropaStufeManager(ep) {
+  if (!ep) return null;
+  if (ep.phase === "sieger") return ep.finalSieg ? "Sieger" : "Finale";
+  if (ep.phase === "ausgeschieden") return ({ Zwischenrunde: "Zwischenrunde", Achtelfinale: "Achtelfinale", Viertelfinale: "Viertelfinale", Halbfinale: "Halbfinale", Finale: "Finale" })[ep.ausgeschiedenIn] || "Ligaphase";
+  return ({ playoff: "Zwischenrunde", achtelfinale: "Achtelfinale", viertelfinale: "Viertelfinale", halbfinale: "Halbfinale", finale: "Finale" })[ep.phase] || "Ligaphase";
+}
+
+function jwEuroStufeZiehen(rel) {
+  const grenzen = [["Sieger", 0.02 + 0.08 * rel], ["Finale", 0.03 + 0.08 * rel], ["Halbfinale", 0.07 + 0.10 * rel], ["Viertelfinale", 0.12 + 0.12 * rel], ["Achtelfinale", 0.15], ["Zwischenrunde", 0.15]];
+  const u = Math.random();
+  let acc = 0;
+  for (const [n, pr] of grenzen) { acc += pr; if (u < acc) return n; }
+  return "Ligaphase";
+}
+
+// Stärke je Nation (Schnitt der 14 besten Spieler, fehlende Plätze mit 58 aufgefüllt) → Turnierstufe je Nation.
+function jwTurnierStufen(divisions, deutschesErgebnis) {
+  const proNation = {};
+  Object.values(divisions).forEach(d => Object.values(d.squads || {}).forEach(sq => sq.forEach(p => {
+    if (!p.nationalitaet) return;
+    (proNation[p.nationalitaet] = proNation[p.nationalitaet] || []).push(p);
+  })));
+  const staerke = {};
+  Object.entries(proNation).forEach(([n, liste]) => {
+    const top = liste.map(p => p.rating).sort((a, b) => b - a).slice(0, 14);
+    while (top.length < 14) top.push(58);
+    staerke[n] = top.reduce((t, x) => t + x, 0) / 14;
+  });
+  const stufen = {};
+  const slots = [...JW_TURNIER_SLOTS];
+  let nationen = Object.keys(proNation);
+  if (deutschesErgebnis && deutschesErgebnis.erreichteRunde) {
+    const st = deutschesErgebnis.erreichteRunde;
+    stufen["Deutschland"] = st;
+    const i = slots.indexOf(st);
+    if (i >= 0) slots.splice(i, 1);
+    nationen = nationen.filter(n => n !== "Deutschland");
+  }
+  nationen.map(n => ({ n, w: staerke[n] + (Math.random() - 0.5) * 10 })).sort((a, b) => b.w - a.w).forEach((x, i) => {
+    stufen[x.n] = slots[i] || "Gruppenphase";
+  });
+  return { stufen, proNation };
+}
+
+function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, managerTeam, letztesTurnier }) {
+  const kandidaten = [];
+  ["BL", "L2"].forEach(divId => {
+    const d = divisions[divId];
+    if (!d?.squads) return;
+    Object.entries(d.squads).forEach(([team, squad]) => squad.forEach(p => {
+      if ((p.spiele || 0) < JW_MIN_SPIELE) return;
+      const wertung = p.rating * (JW_RATING_GEWICHT[p.pos] ?? 0.5) + (p.tore || 0) * 4 + (p.vorlagen || 0) * 2 - (p.gelb || 0) * 0.5 - (p.rot || 0) * 3;
+      kandidaten.push({ p, team, divId, eff: wertung * Math.min(1, (p.spiele || 0) / 22) });
+    }));
+  });
+  if (kandidaten.length < 3) return null;
+  const maxEff = Math.max(...kandidaten.map(c => c.eff * (JW_TIER_FAKTOR[c.divId] ?? 0.5)), 1);
+  const maxEffTeam = {};
+  kandidaten.forEach(c => { maxEffTeam[c.team] = Math.max(maxEffTeam[c.team] || 0, c.eff); });
+
+  // Titel
+  const meister = {};
+  ["BL", "L2"].forEach(id => { const d = divisions[id]; if (d?.table?.length) meister[id] = sortedTable(d.table)[0]?.name; });
+
+  // Europapokal je Verein: eigener Verein echt, die übrigen BL-Spitzenteams nach Stärke geschätzt
+  const euro = {};
+  const bl = divisions.BL;
+  if (bl?.table?.length) {
+    const tab = sortedTable(bl.table);
+    const teamStaerke = {};
+    Object.entries(bl.squads || {}).forEach(([t, sq]) => {
+      const top = sq.map(p => p.rating).sort((a, b) => b - a).slice(0, 11);
+      teamStaerke[t] = top.length ? top.reduce((x, y) => x + y, 0) / top.length : 0;
+    });
+    const werte = Object.values(teamStaerke);
+    const minS = Math.min(...werte), maxS = Math.max(...werte);
+    const wettbewerbe = ["CL", "CL", "CL", "CL", "EL", "ECL"];
+    tab.slice(0, 6).forEach((t, i) => {
+      if (t.name === managerTeam) return;
+      const rel = maxS > minS ? (teamStaerke[t.name] - minS) / (maxS - minS) : 0.5;
+      euro[t.name] = { wettbewerb: wettbewerbe[i], stufe: jwEuroStufeZiehen(rel) };
+    });
+    if (pokalsieger && pokalsieger !== managerTeam && !euro[pokalsieger]) {
+      const rel = maxS > minS ? ((teamStaerke[pokalsieger] ?? minS) - minS) / (maxS - minS) : 0.3;
+      euro[pokalsieger] = { wettbewerb: "EL", stufe: jwEuroStufeZiehen(rel) };
+    }
+  }
+  const mStufe = jwEuropaStufeManager(europapokal);
+  if (mStufe) euro[managerTeam] = { wettbewerb: europapokal.wettbewerb, stufe: mStufe };
+  // Höchstens ein Sieger pro Wettbewerb — der eigene (echte) Sieg hat Vorrang
+  ["CL", "EL", "ECL"].forEach(wb => {
+    const sieger = Object.entries(euro).filter(([, v]) => v.wettbewerb === wb && v.stufe === "Sieger");
+    if (sieger.length <= 1) return;
+    const behalte = sieger.find(([t]) => t === managerTeam) || sieger[0];
+    sieger.forEach(([t]) => { if (t !== behalte[0]) euro[t] = { ...euro[t], stufe: "Finale" }; });
+  });
+
+  // WM/EM
+  const turnierJahr = season % 2 === 0 || !!letztesTurnier;
+  const turnierName = letztesTurnier?.wettbewerb || (season % 4 === 2 ? "WM" : "EM");
+  let turnier = null;
+  if (turnierJahr) {
+    const t = jwTurnierStufen(divisions, letztesTurnier && letztesTurnier.erreichteRunde ? { erreichteRunde: letztesTurnier.erreichteRunde } : null);
+    const rang = {};
+    Object.entries(t.proNation).forEach(([n, liste]) => liste.slice().sort((a, b) => b.rating - a.rating).forEach((p, i) => { rang[p.id] = i; }));
+    turnier = { name: turnierName, stufen: t.stufen, rang };
+  }
+
+  const kurz = wb => EUROPAPOKAL_NAMEN[wb]?.name || wb;
+  const bewertet = kandidaten.map(c => {
+    const tier = JW_TIER_FAKTOR[c.divId] ?? 0.5;
+    const share = Math.min(1, c.eff / (maxEffTeam[c.team] || 1));
+    const L = c.eff * tier / maxEff * 60;
+    let T = 0; const gruende = [];
+    if (L >= 50) gruende.push("Topleistung in der Liga");
+    if ((c.p.tore || 0) >= 10 || (c.p.vorlagen || 0) >= 10) gruende.push(`${c.p.tore || 0} Tore, ${c.p.vorlagen || 0} Vorlagen`);
+    if (meister[c.divId] === c.team) { T += c.divId === "BL" ? 10 : 5; gruende.push(c.divId === "BL" ? "Deutscher Meister" : "Zweitligameister"); }
+    if (pokalsieger && c.team === pokalsieger) { T += 5; gruende.push("Pokalsieger"); }
+    T *= 0.6 + 0.4 * share;
+    let E = 0;
+    const eu = euro[c.team];
+    if (eu) {
+      E = (JW_EURO_PUNKTE[eu.stufe] || 0) * (JW_EURO_FAKTOR[eu.wettbewerb] || 0.5) * (0.55 + 0.45 * share);
+      gruende.push(eu.stufe === "Sieger" ? `${kurz(eu.wettbewerb)}-Sieger` : eu.stufe === "Finale" ? `Finalist ${kurz(eu.wettbewerb)}` : eu.stufe === "Ligaphase" ? `Teilnehmer ${kurz(eu.wettbewerb)}` : `${eu.stufe} ${kurz(eu.wettbewerb)}`);
+    }
+    let W = 0;
+    if (turnier && c.p.nationalitaet) {
+      const st = turnier.stufen[c.p.nationalitaet];
+      const r = turnier.rang[c.p.id] ?? 99;
+      const rolle = r < 11 ? 1 : r < 23 ? 0.5 : 0;
+      W = (JW_TURNIER_PUNKTE[st] || 0) * rolle;
+      if (W > 0) gruende.push(st === "Sieger" ? `${turnier.name}-Sieger` : st === "Gruppenphase" ? `${turnier.name}-Teilnehmer` : `${st} bei der ${turnier.name}`);
+    }
+    return { c, L, T, E, W, gruende };
+  });
+
+  const waehle = (gew) => {
+    const sortiert = bewertet.map(b => ({ b, punkte: (gew.L * b.L + gew.T * b.T + gew.E * b.E + gew.W * b.W) * (1 + (Math.random() - 0.5) * 0.08) }))
+      .sort((x, y) => y.punkte - x.punkte);
+    let top = sortiert.slice(0, 3);
+    const a = top[0];
+    const nahe = top.filter(x => (a.punkte - x.punkte) / a.punkte < 0.08);
+    if (nahe.length > 1) {
+      const gewichte = nahe.map(x => 1 - 0.7 * ((a.punkte - x.punkte) / a.punkte) / 0.08);
+      let u = Math.random() * gewichte.reduce((t, g) => t + g, 0), idx = 0;
+      for (let i = 0; i < gewichte.length; i++) { u -= gewichte[i]; if (u <= 0) { idx = i; break; } }
+      const gewinner = nahe[idx];
+      top = [gewinner, ...top.filter(x => x !== gewinner)];
+    }
+    return top.map(x => ({
+      id: x.b.c.p.id, name: x.b.c.p.name, verein: x.b.c.team, pos: x.b.c.p.pos, posName: x.b.c.p.posName, alter: x.b.c.p.alter,
+      rating: x.b.c.p.rating, nation: x.b.c.p.nationalitaet || null, punkte: Math.round(x.punkte * 10) / 10, gruende: x.b.gruende.slice(0, 4)
+    }));
+  };
+  return {
+    saison: season,
+    turnier: turnier ? { name: turnier.name, mitEchtemErgebnis: !!letztesTurnier } : null,
+    europa: { top: waehle({ L: 1, T: 1, E: 1, W: 0.7 }) },
+    welt: { top: waehle({ L: 0.75, T: 0.8, E: 0.8, W: 1.4 }) }
+  };
+}
+
+function jwEhrungFuerSpieler(p, wahl) {
+  if (!wahl) return p;
+  const europa = wahl.europa?.top?.[0]?.id === p.id, welt = wahl.welt?.top?.[0]?.id === p.id;
+  if (!europa && !welt) return p;
+  return { ...p, ehrungenEuropa: (p.ehrungenEuropa || 0) + (europa ? 1 : 0), ehrungenWelt: (p.ehrungenWelt || 0) + (welt ? 1 : 0) };
+}
+function wendeJahresWahlAn(divisions, wahl) {
+  if (!wahl) return divisions;
+  const ids = new Set([wahl.europa?.top?.[0]?.id, wahl.welt?.top?.[0]?.id].filter(Boolean));
+  const neu = {};
+  Object.entries(divisions).forEach(([divId, d]) => {
+    if (!d?.squads || !Object.values(d.squads).some(sq => sq.some(p => ids.has(p.id)))) { neu[divId] = d; return; }
+    const squads = {};
+    Object.entries(d.squads).forEach(([t, sq]) => { squads[t] = sq.some(p => ids.has(p.id)) ? sq.map(p => ids.has(p.id) ? jwEhrungFuerSpieler(p, wahl) : p) : sq; });
+    neu[divId] = { ...d, squads };
+  });
+  return neu;
+}
+// Alle Ehrungen eines Spielers aus dem dauerhaften Register (überlebt Verkauf und Karriereende)
+function jwEhrungenListe(wahlen, id) {
+  const out = [];
+  (wahlen || []).forEach(w => ["europa", "welt"].forEach(art => {
+    const i = (w[art]?.top || []).findIndex(x => x.id === id);
+    if (i >= 0) out.push({ saison: w.saison, art, platz: i + 1 });
+  }));
+  return out;
+}
+
+
+/* =========================================================================
+   INVESTOREN (50+1) — Minderheitsbeteiligungen am Verein
+   Der Verein behält immer die Stimmenmehrheit (höchstens 49 % extern). Im echten Fussball reden
+   Investoren in Deutschland formal nicht bei Transfers mit — der Einfluss läuft über Erwartungen,
+   Rendite (Dividende) und Fan-Reaktionen. Genau das bildet das Spiel ab.
+   ========================================================================= */
+const INVESTOR_MAX_GESAMT = 49;
+const INVESTOR_TYPEN = {
+  finanz: { label: "Finanzinvestor", preis: 1.0, protest: 0.7, maxAnteil: 25, ausschuettung: 0.6, sponsoringBonus: 0,
+    beschreibung: "Will vor allem Rendite. Zahlt fair, erwartet ein positives Jahresergebnis. Fans sehen ihn kritisch." },
+  konzern: { label: "Konzernpartner", preis: 0.95, protest: 0.4, maxAnteil: 30, ausschuettung: 0.4, sponsoringBonus: 0.012,
+    beschreibung: "Bringt Sponsoring und Sichtbarkeit mit, erwartet dafür sportlichen Erfolg (Europapokal-Plätze). Fans reagieren gemischt." },
+  staatsfonds: { label: "Staatsfonds / Mäzen", preis: 1.15, protest: 1.0, maxAnteil: 49, ausschuettung: 0.5, sponsoringBonus: 0,
+    beschreibung: "Sehr viel Geld, hohe Erwartungen (Titelrennen). Fans reagieren am stärksten mit Protest, Misserfolge werden nicht geduldet." },
+  lokal: { label: "Lokale Unternehmer", preis: 0.85, protest: -0.4, maxAnteil: 12, ausschuettung: 0.3, sponsoringBonus: 0,
+    beschreibung: "Region und Verein verbunden. Wenig Geld, bescheidene Erwartungen (Klassenerhalt). Fans mögen das." }
+};
+const INVESTOR_NAMEN = {
+  finanz: ["Northbridge Capital", "Halcyon Partners", "Meridian Sports Capital", "Argent Equity Group", "Vantage Peak Partners"],
+  konzern: ["Technova AG", "Brenner Logistik Gruppe", "Alpenwerk Industrie AG", "Kronos Automotive", "Helvetia Energie Holding"],
+  staatsfonds: ["Al-Nahar Sports Investment", "Qadir Sovereign Fund", "Eastgate Royal Holding", "Horizon Gulf Capital"],
+  lokal: ["Regionale Unternehmer-Runde", "Mittelstandsinitiative Region", "Bürgerkonsortium", "Familie Brandner & Partner", "Wirtschaftsring Stadt"]
+};
+function saisonReingewinn(f) {
+  if (!f) return 0;
+  const ertrag = (f.ertragTicketing || 0) + (f.ertragFanartikel || 0) + (f.ertragImbiss || 0) + (f.ertragTransfers || 0) + (f.ertragSponsoring || 0) + (f.ertragTV || 0) + (f.ertragEuropapokal || 0) + (f.ertragPokal || 0) + (f.ertragLaenderspiel || 0) + (f.ertragEvents || 0) + (f.ertragFanclub || 0);
+  const aufwand = (f.aufwandGehalt || 0) + (f.aufwandMitarbeiterstab || 0) + (f.aufwandManagerlohn || 0) + (f.aufwandSpielerloehne || 0) + (f.aufwandReisen || 0) + (f.aufwandTransfers || 0) + (f.aufwandBerater || 0) + (f.aufwandFanartikel || 0) + (f.aufwandImbiss || 0) + (f.aufwandStadion || 0) + (f.aufwandStadionmiete || 0) + (f.aufwandMaterial || 0) + (f.aufwandPersonal || 0) + (f.aufwandTrainingslager || 0) + (f.aufwandJugend || 0) + (f.aufwandSicherheit || 0) + (f.aufwandBetrieb || 0) + (f.aufwandSchiedsrichter || 0) + (f.aufwandZinsen || 0) + (f.aufwandSonstiges || 0);
+  return ertrag - aufwand;
+}
+// Gesamtwert des Vereins: Kader, Stadion und Marke (ligaabhängig) — Basis für Kaufpreis und Rückkauf
+function berechneVereinsWert(squad, managerDivId, stadion, markenwert) {
+  const kader = (squad || []).filter(p => !p.leihspieler).reduce((t, p) => t + berechneMarktwertAlt(p, managerDivId), 0);
+  const kap = STADION_KATEGORIEN.reduce((t, kat) => t + (stadion?.[kat]?.kapazitaet || 0), 0);
+  const tierF = ({ 1: 1, 2: 0.45, 3: 0.2 })[divisionTier(managerDivId)] ?? 0.1;
+  return Math.round(kader * 0.8 + kap * 1500 + (markenwert ?? 50) * 400000 * tierF);
+}
+// Von den Mitgliedern beschlossene Obergrenze für externe Investoren (höchstens die gesetzliche 49 %)
+function investorGrenzeEff(vm) { return Math.max(0, Math.min(INVESTOR_MAX_GESAMT, vm?.investorGrenze ?? INVESTOR_MAX_GESAMT)); }
+function mgTicketZustimmung(vm, prozent, ticketVerh) {
+  return Math.max(0.05, Math.min(0.95, 0.62 + ((vm.stimmung ?? 60) - 50) / 150 - prozent * 2.5 + (ticketVerh < 0.95 ? 0.1 : ticketVerh > 1.1 ? -0.15 : 0)));
+}
+function mgGrenzeZustimmung(vm, neueGrenze) {
+  return Math.max(0.05, Math.min(0.95, 0.55 + ((vm.stimmung ?? 60) - 50) / 150 - (neueGrenze - investorGrenzeEff(vm)) / 100 * 1.2));
+}
+function mgNamensrechteZustimmung(vm) { return Math.max(0.05, Math.min(0.9, 0.42 + ((vm.stimmung ?? 60) - 50) / 150)); }
+function mgNamensrechteGesperrt(vm, season) { return !!vm && vm.namensrechte?.status === "gesperrt" && (vm.namensrechte.bisSaison ?? -1) >= season; }
+function mgNamensrechteErlaubt(vm) { return !!vm && vm.namensrechte?.status === "erlaubt"; }
+function mgAusbauZuschuss(vm, divId, faktor) { return Math.max(1000, Math.round(vm.anzahl * mgReferenz(divId) * faktor / 500) * 500); }
+function mgAusbauZustimmung(vm, auslastung) { return Math.max(0.05, Math.min(0.95, 0.6 + ((vm.stimmung ?? 60) - 50) / 150 + ((auslastung ?? 0.8) >= 0.9 ? 0.1 : -0.1))); }
+function stadionAusbauMoeglich(st) {
+  if (!st || !st.eigentum) return false;
+  const gesamt = STADION_KATEGORIEN.reduce((t, k) => t + (st[k]?.kapazitaet || 0), 0);
+  const a = letzteAuslastung(st, 3);
+  return a !== null && a >= 0.95 && gesamt < STADION_MAX_KAPAZITAET - 500;
+}
+function investorSummeAnteil(inv) { return (inv?.beteiligungen || []).reduce((t, b) => t + b.anteil, 0); }
+function investorPreis(anteil, vereinsWert, typ) { return Math.round((anteil / 100) * vereinsWert * INVESTOR_TYPEN[typ].preis / 1000) * 1000; }
+function investorRueckkaufPreis(b, vereinsWert) { return Math.round((b.anteil / 100) * vereinsWert * 1.10 / 1000) * 1000; }
+function investorFanReaktion(typ, anteil) { return Math.round(-INVESTOR_TYPEN[typ].protest * anteil / 4); }
+function investorProtestStaerke(typ, anteil) { const w = INVESTOR_TYPEN[typ].protest; return w <= 0 ? 0 : Math.max(1, Math.round(w * anteil / 12)); }
+
+function generiereInvestorAngebot({ managerDivId, divisionTeams, vereinsWert, markenwert, fanBonus, inv, season, erzwingen = false, maxGesamt = INVESTOR_MAX_GESAMT }) {
+  const tier = divisionTier(managerDivId);
+  if (tier > 3) return null;
+  if (!erzwingen && (fanBonus ?? 0) < -10) return null; // Image zu schlecht — Investoren scheuen das
+  const frei = maxGesamt - investorSummeAnteil(inv);
+  if (frei < 5) return null;
+  const typen = ["lokal"];
+  if (tier <= 2) typen.push("konzern", "finanz");
+  if (tier === 1 && (markenwert ?? 0) >= MARKEN_NEUTRAL) typen.push("staatsfonds");
+  const typ = typen[Math.floor(Math.random() * typen.length)];
+  const def = INVESTOR_TYPEN[typ];
+  const optionen = [5, 10, 15, 20, 25, 30, 40, 49].filter(a => a <= Math.min(def.maxAnteil, frei));
+  if (!optionen.length) return null;
+  const anteil = optionen[Math.floor(Math.random() * optionen.length)];
+  const n = (divisionTeams || []).length || 18;
+  let ziel;
+  if (typ === "finanz") ziel = { art: "ergebnis", text: "Positives Jahresergebnis" };
+  else if (typ === "lokal") ziel = { art: "klassenerhalt", text: "Klassenerhalt" };
+  else if (typ === "konzern") { const pl = tier === 1 ? 6 : 5; ziel = { art: "platz", platz: pl, text: `Tabellenplatz ${pl} oder besser` }; }
+  else ziel = { art: "platz", platz: 3, text: "Tabellenplatz 3 oder besser (Titelrennen)" };
+  if (ziel.art === "klassenerhalt") ziel.platz = Math.max(1, n - 3);
+  const namen = INVESTOR_NAMEN[typ];
+  return {
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
+    typ, name: namen[Math.floor(Math.random() * namen.length)], anteil,
+    preis: investorPreis(anteil, vereinsWert, typ), ziel, restSpieltage: 12, saison: season
+  };
+}
+
+
+/* =========================================================================
+   VEREINSMITGLIEDER & MITGLIEDERVERSAMMLUNG
+   Entwickelt sich aus dem Fanclub: Sobald der Fanclub gross genug ist, kann der Verein ein
+   Mitgliedermodell einführen (Jahresbeitrag frei einstellbar, höchstens einmal pro Saison).
+   Die Mitgliederzahl wächst mit Erfolg, Stimmung und Marke und sinkt bei hohem Beitrag, Protest
+   gegen Investoren und Abstieg. Einmal pro Saison tagt die Mitgliederversammlung; Mitglieder müssen
+   ausserdem grösseren Investoren-Einstiegen (ab 15 %) zustimmen — bei Ablehnung scheitert der Deal.
+   ========================================================================= */
+const MG_REFERENZ_BEITRAG = { OL: 20, RL: 25, L3: 35, L2: 45, BL: 60 };
+const MG_BEITRAG_BEREICH = { OL: [5, 50], RL: [10, 60], L3: [15, 80], L2: [20, 100], BL: [30, 150] };
+const MG_MEILENSTEINE = [500, 1000, 2500, 5000, 10000, 25000, 50000, 100000];
+const MG_ABSTIMMUNG_AB_ANTEIL = 15;
+function mgReferenz(divId) { return MG_REFERENZ_BEITRAG[divId] || 20; }
+function mgBereich(divId) { return MG_BEITRAG_BEREICH[divId] || [5, 50]; }
+function mgPreisFaktor(beitrag, divId) { return Math.max(0.35, Math.min(1.6, Math.pow(mgReferenz(divId) / Math.max(1, beitrag), 0.7))); }
+function mgStartAnzahl(fanclubGroesse, beitrag, divId) { return Math.max(40, Math.round(fanclubGroesse * 0.6 * mgPreisFaktor(beitrag, divId))); }
+function mgFreigeschaltet(fanclub, divId, saisonsImAmt) {
+  return (saisonsImAmt || 0) >= 1 && (fanclub?.groesse || 0) >= (FANCLUB_BASIS_GROESSE[divId] || 180) * 0.9;
+}
+function mgAbrunden5(n) { return Math.max(5, Math.round(n / 5) * 5); }
+// Zustimmungsquote der Mitglieder zu einem Investoren-Einstieg (Erwartungswert, ohne Zufall)
+function mgZustimmung(vm, angebot) {
+  const protest = INVESTOR_TYPEN[angebot.typ].protest;
+  const p = 0.62 + ((vm?.stimmung ?? 60) - 50) / 200 - Math.max(0, protest) * angebot.anteil / 140 + (protest < 0 ? 0.1 : 0);
+  return Math.max(0.05, Math.min(0.95, p));
+}
+// Zustimmung zu einer Beitragserhöhung (Erwartungswert, ohne Zufall)
+function mgErhoehungZustimmung(vm, neuerBeitrag, divId) {
+  const delta = (neuerBeitrag - vm.beitrag) / mgReferenz(divId);
+  return Math.max(0.05, Math.min(0.95, 0.68 + ((vm.stimmung ?? 60) - 50) / 150 - delta * 1.6));
+}
+function mgNeueVersammlung({ vm, divId, platz, anzahlTeams, trainerZufriedenheit, investoren, season, ticketVerh = 1, ausbauMoeglich = false, dkRefPreis = 0, umstrittenerSponsor = null }) {
+  const ref = mgReferenz(divId);
+  const antraege = [];
+  // Entlastung des Vorstands: die Mitglieder stimmen ab (Stimmung, Tabellenlage, Trainer-Zufriedenheit)
+  {
+    const platzScore = ((anzahlTeams / 2) - platz) / anzahlTeams * 0.5;
+    const q = Math.max(0.05, Math.min(0.97, 0.55 + ((vm.stimmung ?? 60) - 50) / 150 + platzScore + ((trainerZufriedenheit ?? 70) - 50) / 400 + (Math.random() - 0.5) * 0.1));
+    const quote = Math.round(q * 100), ok = q >= 0.5;
+    antraege.push({ id: "entlastung", auto: true, quote, ok, titel: "Entlastung des Vorstands", text: `Die Mitglieder haben über die Entlastung des Vorstands abgestimmt: ${quote} % Zustimmung — der Vorstand wird ${ok ? "entlastet" : "NICHT entlastet"}.`, jaText: `Entlastung ${ok ? "erteilt" : "verweigert"} (${quote} %)`, neinText: null });
+  }
+  if (vm.beitrag > ref * 0.9) {
+    const neu = Math.max(mgBereich(divId)[0], mgAbrunden5(vm.beitrag * 0.85));
+    if (neu < vm.beitrag) antraege.push({ id: "beitrag", titel: "Beitragssenkung", text: `Mitglieder beantragen, den Jahresbeitrag von ${vm.beitrag} € auf ${neu} € zu senken.`, jaText: `Beitrag auf ${neu} € senken`, neinText: "Beitrag unverändert lassen", neuerBeitrag: neu });
+  }
+  if (ticketVerh > 1.1) antraege.push({ id: "ticket", titel: "Faire Ticketpreise", text: "Mitglieder fordern, die Ticketpreise um 10 % zu senken: Stadion und Kurve sollen für alle bezahlbar bleiben.", jaText: "Preise um 10 % senken", neinText: "Preise beibehalten" });
+  {
+    const summeInv = investorSummeAnteil(investoren), g = investorGrenzeEff(vm);
+    if (g >= 40 && (summeInv >= 10 || (vm.stimmung ?? 60) < 55)) {
+      const neu = Math.max(25, Math.ceil(summeInv / 5) * 5);
+      if (neu < g) antraege.push({ id: "investorgrenze", titel: "Obergrenze für Investoren", text: `Mitglieder beantragen, externe Beteiligungen auf höchstens ${neu} % zu begrenzen (bisher ${g} %). Bestehende Beteiligungen bleiben.`, jaText: `Obergrenze ${neu} % beschliessen`, neinText: "Ablehnen", grenze: neu });
+    }
+  }
+  {
+    const dk = vm.dauerkartenRabatt ?? 0;
+    if (dk < 0.2 && (dk === 0 || (vm.stimmung ?? 60) < 60) && dkRefPreis > 0) {
+      const neu = dk === 0 ? 0.10 : Math.round((dk + 0.05) * 100) / 100;
+      const minder = Math.round(Math.floor(vm.anzahl * 0.25) * dkRefPreis * neu / 500) * 500;
+      antraege.push({ id: "dauerkarte", titel: "Dauerkarten-Rabatt für Mitglieder", text: `Mitglieder beantragen ${Math.round(neu * 100)} % Rabatt auf Dauerkarten (geschätzte Mindereinnahmen ca. ${minder.toLocaleString("de-CH")} € pro Saison).`, jaText: `${Math.round(neu * 100)} % Rabatt beschliessen`, neinText: "Ablehnen", neuerRabatt: neu });
+    }
+  }
+  if (umstrittenerSponsor) {
+    const u = umstrittenerSponsor;
+    antraege.push({ id: "sponsortrennung", titel: "Trennung vom umstrittenen Sponsor", text: `Mitglieder fordern die Trennung vom ${u.bezeichnung} ${u.firma} (${u.grund}). Die Vertragsstrafe beträgt eine Jahresrate: ${u.betragProJahr.toLocaleString("de-CH")} €.`, jaText: `Vertrag auflösen (−${u.betragProJahr.toLocaleString("de-CH")} €)`, neinText: "Sponsor behalten", kosten: u.betragProJahr, slot: u.slot, firma: u.firma });
+  }
+  if (ausbauMoeglich) {
+    const zuschuss = mgAusbauZuschuss(vm, divId, 0.15);
+    antraege.push({ id: "ausbau", titel: "Stadionerweiterung", text: `Das Stadion ist regelmässig ausverkauft. Mitglieder beantragen eine Erweiterung und sammeln per Stadionbausteinen ${zuschuss.toLocaleString("de-CH")} € für den Ausbau.`, jaText: `Ausbau unterstützen (+${zuschuss.toLocaleString("de-CH")} €)`, neinText: "Ablehnen", zuschuss });
+  }
+  const kosten = Math.max(500, Math.round(vm.anzahl * ref * 0.12 / 500) * 500);
+  antraege.push({ id: "fanprojekt", titel: "Fanprojekt & Jugendarbeit", text: `Antrag auf einen Vereinszuschuss von ${kosten.toLocaleString("de-CH")} € für Fanprojekt und Jugendarbeit.`, jaText: "Zuschuss bewilligen", neinText: "Ablehnen", kosten });
+  if (platz > anzahlTeams * 0.65 || trainerZufriedenheit < 45) antraege.push({ id: "rechenschaft", titel: "Rechenschaft zur sportlichen Lage", text: "Mitglieder fordern eine offene Aussprache über die sportliche Entwicklung.", jaText: "Aussprache zulassen", neinText: "Debatte abblocken" });
+  else if ((investoren?.beteiligungen || []).length) antraege.push({ id: "investor", titel: "Mitsprache gegenüber Investoren", text: `Mitglieder fordern einen jährlichen Bericht über ${investoren.beteiligungen[0].name}.`, jaText: "Bericht zusagen", neinText: "Ablehnen" });
+  return { saison: season, antraege: [antraege[0], ...antraege.slice(1, 5)], eigenerAntrag: false, eigeneErledigt: [] };
 }
 
 function simulateDivisionMatchday(division, coachBonuses = {}, managerTeam = null, standardInfoMap = {}, managerFormation = null) {
@@ -9756,7 +10631,7 @@ function fallbackSeasonTransition(divisions, season, managerTeam) {
               gesamtkarriereGelb: (p.gesamtkarriereGelb || 0) + (p.gelb || 0),
               gesamtkarriereRot: (p.gesamtkarriereRot || 0) + (p.rot || 0),
               gesamtkarriereSpiele: (p.gesamtkarriereSpiele || 0) + (p.spiele || 0),
-              tore: 0, ligaTore: 0, vorlagen: 0, gelb: 0, rot: 0, elfmeterTore: 0, eckballTore: 0, freistossTore: 0, verletzungenSaison: 0, spiele: 0, saisonEntwicklungen: 0, form: sommerForm(p.form), frische: 100, geschont: false, startelf: 0, verletzung: null, kartenSperre: false, junior: false, jugendfoerderung: false
+              tore: 0, ligaTore: 0, ligaVorlagen: 0, gelbWb: null, sperreWb: null, vorlagen: 0, gelb: 0, rot: 0, elfmeterTore: 0, eckballTore: 0, freistossTore: 0, verletzungenSaison: 0, spiele: 0, saisonEntwicklungen: 0, form: sommerForm(p.form), frische: 100, geschont: false, startelf: 0, verletzung: null, kartenSperre: false, junior: false, jugendfoerderung: false
               };
             })
             .filter(p => {
@@ -10058,7 +10933,7 @@ function processSeasonTransitionInner(divisions_, season, managerTeam, relegatio
               gesamtkarriereGelb: (p.gesamtkarriereGelb || 0) + (p.gelb || 0),
               gesamtkarriereRot: (p.gesamtkarriereRot || 0) + (p.rot || 0),
               gesamtkarriereSpiele: (p.gesamtkarriereSpiele || 0) + (p.spiele || 0),
-              tore: 0, ligaTore: 0, vorlagen: 0, gelb: 0, rot: 0, elfmeterTore: 0, eckballTore: 0, freistossTore: 0, verletzungenSaison: 0, spiele: 0, saisonEntwicklungen: 0, form: sommerForm(p.form), frische: 100, geschont: false, startelf: 0, verletzung: null, kartenSperre: false, junior: false, jugendfoerderung: false
+              tore: 0, ligaTore: 0, ligaVorlagen: 0, gelbWb: null, sperreWb: null, vorlagen: 0, gelb: 0, rot: 0, elfmeterTore: 0, eckballTore: 0, freistossTore: 0, verletzungenSaison: 0, spiele: 0, saisonEntwicklungen: 0, form: sommerForm(p.form), frische: 100, geschont: false, startelf: 0, verletzung: null, kartenSperre: false, junior: false, jugendfoerderung: false
             };
           })
           // Rente: Spieler ab 38 hören auf, ab 35 mit steigender Wahrscheinlichkeit — sonst würden
@@ -10130,7 +11005,7 @@ function neuerSaisonSpieler(p) {
     karriereGelb: (p.karriereGelb || 0) + (p.gelb || 0), karriereRot: (p.karriereRot || 0) + (p.rot || 0), karriereSpiele: (p.karriereSpiele || 0) + (p.spiele || 0),
     gesamtkarriereTore: (p.gesamtkarriereTore || 0) + (p.tore || 0), gesamtkarriereVorlagen: (p.gesamtkarriereVorlagen || 0) + (p.vorlagen || 0),
     gesamtkarriereGelb: (p.gesamtkarriereGelb || 0) + (p.gelb || 0), gesamtkarriereRot: (p.gesamtkarriereRot || 0) + (p.rot || 0), gesamtkarriereSpiele: (p.gesamtkarriereSpiele || 0) + (p.spiele || 0),
-    tore: 0, ligaTore: 0, vorlagen: 0, gelb: 0, rot: 0, elfmeterTore: 0, eckballTore: 0, freistossTore: 0, verletzungenSaison: 0, spiele: 0, saisonEntwicklungen: 0,
+    tore: 0, ligaTore: 0, ligaVorlagen: 0, gelbWb: null, sperreWb: null, vorlagen: 0, gelb: 0, rot: 0, elfmeterTore: 0, eckballTore: 0, freistossTore: 0, verletzungenSaison: 0, spiele: 0, saisonEntwicklungen: 0,
     form: sommerForm(p.form), frische: 100, geschont: false, startelf: 0, verletzung: null, kartenSperre: false
   };
 }
@@ -10384,6 +11259,7 @@ function TabelleView({ division, managerTeam, managerBonus = 0 }) {
   const [gewaehlterVerein, setGewaehlterVerein] = useState(null);
   const tab = sortedTable(division.table);
   const torschuetzenkoenig = ermittleTorschuetzenkoenig(division);
+  const vorlagenkoenig = ermittleVorlagenkoenig(division);
   const gewaehlteZeile = gewaehlterVerein ? tab.find(r => r.name === gewaehlterVerein) : null;
   const gewaehlterPlatz = gewaehlteZeile ? tab.indexOf(gewaehlteZeile) + 1 : 0;
   const spalteAus = gewaehlteZeile ? "lg:hidden" : "";
@@ -10394,6 +11270,13 @@ function TabelleView({ division, managerTeam, managerBonus = 0 }) {
           <Trophy size={13} className="text-amber-400" />
           Torschützenkönig: <span className="font-semibold">{torschuetzenkoenig.name}</span>
           <span className="text-emerald-600">({torschuetzenkoenig.team}) · {torschuetzenkoenig.tore} Tore</span>
+        </div>
+      )}
+      {vorlagenkoenig && (
+        <div className="flex items-center gap-1.5 text-xs text-amber-300 mb-2 px-1">
+          <Trophy size={13} className="text-sky-400" />
+          Vorlagenkönig: <span className="font-semibold">{vorlagenkoenig.name}</span>
+          <span className="text-emerald-600">({vorlagenkoenig.team}) · {vorlagenkoenig.vorlagen} Vorlagen</span>
         </div>
       )}
       <div className="flex gap-4 items-start">
@@ -10753,6 +11636,29 @@ function SpielerDetailModal({ spieler: p, managerDivId, season, trophaeen, teamN
 
         <SpielerAttributBlock spieler={p} />
 
+        {(() => {
+          const ehr = jwEhrungenListe(KARRIERE_DATEN.jahresWahlen, p.id);
+          if (!ehr.length) return null;
+          const sl = sn => `${sn}/${String(sn + 1).slice(-2)}`;
+          return (
+            <div>
+              <div className="text-[11px] uppercase tracking-wider text-amber-400/80 mb-1.5">Auszeichnungen</div>
+              <div className="space-y-1">
+                {["europa", "welt"].map(art => {
+                  const siege = ehr.filter(e => e.art === art && e.platz === 1);
+                  const platzierungen = ehr.filter(e => e.art === art && e.platz > 1);
+                  return (
+                    <div key={art}>
+                      {siege.length > 0 && <div className="text-xs text-amber-300">🏆 {JW_TITEL[art]}{siege.length > 1 ? ` ${siege.length}×` : ""} <span className="text-emerald-500">({siege.map(e => sl(e.saison)).join(", ")})</span></div>}
+                      {platzierungen.length > 0 && <div className="text-[11px] text-emerald-400">{JW_TITEL[art]}: {platzierungen.map(e => `Platz ${e.platz} (${sl(e.saison)})`).join(", ")}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         <div>
           <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-1.5">Diese Saison</div>
           <div className="grid grid-cols-5 gap-1.5 text-center text-xs">
@@ -10853,7 +11759,7 @@ function SpielerDetailModal({ spieler: p, managerDivId, season, trophaeen, teamN
 // bald aus, wie bisher) sowie neu die Möglichkeit, Spieler mit noch längerer Laufzeit frühzeitig zu
 // verlängern — realistisch günstiger, weil ein fest gebundener Spieler kaum Verhandlungsmacht hat
 // (siehe berechneVertragsAkzeptanz).
-function SpielervertraegeView({ squad, managerDivId, season, datum, onVertragVerlaengern, letzteVertragsverhandlung, vertragGesperrt, beraterVerlaengerungsAngebote, onBeraterVerlaengerungAnnehmen, onBeraterVerlaengerungAblehnen, gehaltsforderungen = [], onForderungAnnehmen, onForderungAblehnen, verkaufsliste = [], eingehendeAngebote = [], kapitaenId = null, onAufMarktSetzen, onVonMarktNehmen, ligaSpiele = 0 }) {
+function SpielervertraegeView({ squad, managerDivId, season, datum, onVertragVerlaengern, letzteVertragsverhandlung, vertragGesperrt, beraterVerlaengerungsAngebote, onBeraterVerlaengerungAnnehmen, onBeraterVerlaengerungAblehnen, gehaltsforderungen = [], onForderungAnnehmen, onForderungAblehnen, onForderungGegenangebot, verkaufsliste = [], eingehendeAngebote = [], kapitaenId = null, onAufMarktSetzen, onVonMarktNehmen, ligaSpiele = 0 }) {
   const marktInfoFuer = (sp) => onAufMarktSetzen ? {
     gelistet: verkaufsliste.includes(sp.id),
     angebote: eingehendeAngebote.filter(a => a.spielerId === sp.id).length,
@@ -10882,17 +11788,22 @@ function SpielervertraegeView({ squad, managerDivId, season, datum, onVertragVer
       {gehaltsforderungen.length > 0 && (
         <div className="mb-5">
           <div className="text-[11px] uppercase tracking-wider text-red-400/80 mb-1.5">Gehaltsforderung</div>
-          <p className="text-[11px] text-emerald-600 mb-2">Diese Spieler spielen stark und verdienen unter Marktwert. Ohne Antwort verfällt die Forderung nach 4 Spieltagen, die Stimmung sinkt in der Zwischenzeit.</p>
+          <p className="text-[11px] text-emerald-600 mb-2">Diese Spieler spielen stark und verdienen unter Marktwert. Manche bieten dafür eine Vertragsverlängerung an. Ohne Antwort verfällt die Forderung nach 4 Spieltagen, die Stimmung sinkt in der Zwischenzeit.</p>
           <div className="space-y-2">
             {gehaltsforderungen.filter(f => squad.some(p => p.id === f.spielerId)).map(f => (
               <div key={f.id} className="border border-red-400/40 rounded p-3 text-xs space-y-2" style={{ backgroundColor: "rgba(248,113,113,0.06)" }}>
                 <div className="text-red-300 font-semibold">{f.name} <span className="text-emerald-600 font-normal">· {f.posName} · {f.alter}J · Stärke {f.rating}</span></div>
                 <div className="text-emerald-400">Aktuell {f.altesGehalt.toLocaleString("de-CH")} € → fordert {f.gehalt.toLocaleString("de-CH")} €/Jahr ({f.grund})</div>
-                <div className="text-emerald-600 text-[10px]">Noch {f.restSpieltage} Spieltage Zeit</div>
+                {f.variante === "verlaengerung" && <div className="text-amber-300">Bietet dafür an, den Vertrag um {f.verlaengerungJahre} {f.verlaengerungJahre === 1 ? "Jahr" : "Jahre"} zu verlängern (bis Saison {(squad.find(p => p.id === f.spielerId)?.vertragBisSaison ?? season) + f.verlaengerungJahre}).</div>}
+                <div className="text-emerald-600 text-[10px]">Noch {f.restSpieltage} Spieltage Zeit{(f.restJahre ?? 9) <= 1 ? " · Vertrag läuft bald aus, bei Ablehnung droht ein Wechselwunsch" : ""}</div>
+                {f.gegenangebotAbgelehnt && <div className="text-red-300 text-[10px]">Dein Gegenangebot (nur Lohn) hat er abgelehnt.</div>}
                 <div className="flex gap-2">
-                  <button onClick={() => onForderungAnnehmen(f)} className="flex-1 bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold rounded py-1.5">Erhöhen (+Stimmung)</button>
+                  <button onClick={() => onForderungAnnehmen(f)} className="flex-1 bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold rounded py-1.5">{f.variante === "verlaengerung" ? "Annehmen (Lohn + Verlängerung)" : "Erhöhen (+Stimmung)"}</button>
                   <button onClick={() => onForderungAblehnen(f)} className="flex-1 border border-emerald-700 text-emerald-400 rounded py-1.5">Ablehnen (−Stimmung)</button>
                 </div>
+                {f.variante === "verlaengerung" && !f.gegenangebotAbgelehnt && (
+                  <button onClick={() => onForderungGegenangebot(f)} className="w-full border border-amber-400/50 text-amber-300 rounded py-1.5">Gegenangebot: nur Lohn ({(f.gehaltOhneVerlaengerung || f.gehalt).toLocaleString("de-CH")} €), ohne Verlängerung</button>
+                )}
               </div>
             ))}
           </div>
@@ -11374,7 +12285,7 @@ function SpielplanView({ division, managerTeam, testspiele, season, pokal, europ
       }
       if (zielDatum) letztesVorsaisonTestDatum = zielDatum;
       add(zielDatum, {
-        typ: "test", kurz: "Test - H", gegner: t.gegner,
+        typ: "test", kurz: t.supercup ? "Supercup" : `Test - ${t.heim === false ? "A" : "H"}`, gegner: t.gegner,
         ergebnis: t.ergebnis ? { tHeim: t.ergebnis.tHeim, tGast: t.ergebnis.tGast } : null
       });
     });
@@ -11387,7 +12298,7 @@ function SpielplanView({ division, managerTeam, testspiele, season, pokal, europ
       }
       if (zielDatum) letztesWinterTestDatum = zielDatum;
       add(zielDatum, {
-        typ: "test", kurz: "Test - H", gegner: t.gegner,
+        typ: "test", kurz: t.supercup ? "Supercup" : `Test - ${t.heim === false ? "A" : "H"}`, gegner: t.gegner,
         ergebnis: t.ergebnis ? { tHeim: t.ergebnis.tHeim, tGast: t.ergebnis.tGast } : null
       });
     });
@@ -11408,7 +12319,7 @@ function SpielplanView({ division, managerTeam, testspiele, season, pokal, europ
       const istHeim = r.heim === managerTeam;
       const gegner = istHeim ? r.gast : r.heim;
       add(pokalRundenDatum(blSpieltagDatum, i, 34), {
-        typ: "pokal", kurz: `Pokal (${r.rundenLabel === "finale" ? "Finale" : r.rundenLabel}) - ${istHeim ? "H" : "A"}`, gegner,
+        typ: "pokal", kurz: `Pokal (${r.rundenLabel === "Finale" ? "Finale" : r.rundenLabel}) - ${istHeim ? "H" : "A"}`, gegner,
         ergebnis: { tHeim: r.tHeim, tGast: r.tGast }
       });
     });
@@ -11448,7 +12359,7 @@ function SpielplanView({ division, managerTeam, testspiele, season, pokal, europ
       // wie bei der Ligaphase) — deshalb wird sie, wie gewünscht, laufend ergänzt: sobald ein Gegner
       // bekannt ist, erscheint sie exakt an dem Datum, an dem sie als Nächstes gespielt wird.
       if (europapokal.koGegner) {
-        const istHinspiel = !europapokal.koHinspiel;
+        const istHinspiel = europapokal.koHinspiel ? !!europapokal.koGegner.heimRueck : !europapokal.koGegner.heimRueck;
         add(aktuellesDatum, {
           typ: "europa", kurz: `${EUROPAPOKAL_NAMEN[europapokal.wettbewerb].kurz} - ${istHinspiel ? "H" : "A"}`, gegner: europapokal.koGegner.name, ergebnis: null
         });
@@ -11668,7 +12579,7 @@ function AbwerbeAngebotKarte({ a, onAnnehmen, onAblehnen, eigengewaechs = false,
   );
 }
 
-function TransfermarktView({ division, alleDivisionen, managerTeam, managerDivId, budget, datum, onTransfer, onLeihe, coachName, trainerVorschlaege, onAntwort, eingehendeAngebote, onAngebotAnnehmen, onAngebotAblehnen, verkaufsRechte = [], onRueckkauf, onEigengewaechsRueckholen, spielerberaterAngebote, onSpielerberaterAngebotAnnehmen, onSpielerberaterAngebotAblehnen, ehemaligeEigengewaechse, meineAusgeliehenenSpieler, verkaufsliste, onAufMarktSetzen, onVonMarktNehmen, transferGesperrt, onTransferVerhandlungErgebnis, season, trophaeen }) {
+function TransfermarktView({ division, alleDivisionen, managerTeam, managerDivId, budget, datum, onTransfer, onLeihe, coachName, trainerVorschlaege, onAntwort, eingehendeAngebote, onAngebotAnnehmen, onAngebotAblehnen, verkaufsRechte = [], onRueckkauf, onRueckkaufVerzichten, onEigengewaechsVerzichten, onEigengewaechsRueckholen, spielerberaterAngebote, onSpielerberaterAngebotAnnehmen, onSpielerberaterAngebotAblehnen, ehemaligeEigengewaechse, meineAusgeliehenenSpieler, verkaufsliste, onAufMarktSetzen, onVonMarktNehmen, transferGesperrt, onTransferVerhandlungErgebnis, season, trophaeen }) {
   const fenster = transferfensterStatus(datum);
   const [modus, setModus] = useState("kaufen");
   const [kaufAnsicht, setKaufAnsicht] = useState("markt"); // "markt" | "verein"
@@ -11818,6 +12729,7 @@ function TransfermarktView({ division, alleDivisionen, managerTeam, managerDivId
               </div>
               <div className="text-[11px] text-emerald-500 mt-0.5">Spielt bei {r.verein}. Option gültig bis Saisonende {r.bisSaison}.</div>
               <button disabled={budget < r.rueckkaufPreis} onClick={() => onRueckkauf(r)} className="mt-2 w-full bg-sky-500 hover:bg-sky-400 disabled:bg-emerald-900 disabled:text-emerald-700 text-[#0b1f14] font-bold rounded py-1.5">{budget < r.rueckkaufPreis ? "Nicht genug Budget" : "Zurückkaufen"}</button>
+              <button onClick={() => onRueckkaufVerzichten(r)} className="mt-1.5 w-full border border-emerald-700 text-emerald-300 text-xs rounded py-1.5">Nicht interessiert</button>
             </div>
           ))}
         </div>
@@ -11879,6 +12791,7 @@ function TransfermarktView({ division, alleDivisionen, managerTeam, managerDivId
                 >
                   {gesperrtBis ? `Nächster Versuch ab ${formatDatum(gesperrtBis)}` : "Rückholen anfragen — Heimkehr sorgt für einen Trikot-Ansturm"}
                 </button>
+                <button onClick={() => onEigengewaechsVerzichten(e)} className="w-full mt-1.5 border border-emerald-700 text-emerald-300 text-xs rounded py-1.5">Nicht interessiert — von der Liste nehmen</button>
                 <div className="text-[10px] text-emerald-600 mt-1">
                   Verein stimmt zu: ca. {Math.round(bereit.verein * 100)} %{bereit.vereinGruende.length ? ` (${bereit.vereinGruende.join(", ")})` : ""} · Spieler kommt: ca. {Math.round(bereit.spieler * 100)} %{bereit.spielerGruende.length ? ` (${bereit.spielerGruende.join(", ")})` : ""}
                 </div>
@@ -13564,7 +14477,7 @@ function PokalView({ pokal, managerTeam }) {
                   <div className="text-emerald-500 text-[10px] uppercase tracking-wide mb-0.5">{v.rundenLabel}</div>
                   <div className="grid items-center" style={{ gridTemplateColumns: "1fr auto 1fr" }}>
                     <span className={`text-right pr-2 ${v.heim === managerTeam ? "text-amber-300 font-semibold" : "text-emerald-100"}`}>{v.heim}</span>
-                    <span className="text-emerald-300 font-mono px-2 text-center">{v.tHeim}:{v.tGast}{v.elfmeter ? " n.E." : ""}</span>
+                    <span className="text-emerald-300 font-mono px-2 text-center">{v.tHeim}:{v.tGast}{v.elfmeter ? " n.E." : v.verlaengerung ? " n.V." : ""}</span>
                     <span className={`text-left pl-2 ${v.gast === managerTeam ? "text-amber-300 font-semibold" : "text-emerald-100"}`}>{v.gast}</span>
                   </div>
                 </div>
@@ -13582,6 +14495,258 @@ function PokalView({ pokal, managerTeam }) {
 // Wrapper mit Saison-Auswahl fürs Buchhaltungs-Tab (siehe fanshopHistorie/imbissHistorie fürs
 // gleiche Prinzip beim Fanshop/Verpflegung) — zeigt standardmässig die laufende Saison, erlaubt aber
 // den Zugriff auf archivierte vergangene Saisons, sobald welche vorhanden sind.
+function MitgliederView({ vm, fanclub, managerDivId, saisonsImAmt, season, budget, onStarten, onBeitrag, onAntrag, onEigenerAntrag, onEigenerAntragArt, stadion }) {
+  const ref = mgReferenz(managerDivId);
+  const [lo, hi] = mgBereich(managerDivId);
+  const [wunsch, setWunsch] = useState(ref);
+  const karte = { backgroundColor: "var(--fm-surface)" };
+  const euroT = n => `${Math.round(n).toLocaleString("de-CH")} €`;
+  if (!vm) {
+    const frei = mgFreigeschaltet(fanclub, managerDivId, saisonsImAmt);
+    const erwartet = mgStartAnzahl(fanclub.groesse, wunsch, managerDivId);
+    return (
+      <div className="border border-emerald-800 rounded p-4 space-y-3" style={karte}>
+        <div className="text-[11px] uppercase tracking-wider text-emerald-400/80">Vereinsmitglieder</div>
+        <p className="text-[11px] text-emerald-600">Aus dem Fanclub kann ein richtiger Mitgliederverein werden: feste Jahresbeiträge, mehr Rückhalt und eine Mitgliederversammlung, die mitentscheidet (z.B. bei Investoren). Die Mitglieder erwarten dafür Mitsprache und faire Preise.</p>
+        {!frei ? (
+          <p className="text-[11px] text-amber-300">Noch nicht möglich: Der Fanclub muss mindestens die Grösse der Liga-Basis erreichen ({Math.round((FANCLUB_BASIS_GROESSE[managerDivId] || 180) * 0.9).toLocaleString("de-CH")} Mitglieder, aktuell {fanclub.groesse.toLocaleString("de-CH")}) und du musst mindestens eine Saison im Amt sein.</p>
+        ) : (
+          <>
+            <div className="text-xs text-emerald-300">Jahresbeitrag wählen (Richtwert {ref} €, später nur noch einmal pro Saison änderbar):</div>
+            <div className="flex items-center gap-3">
+              <button onClick={() => setWunsch(w => Math.max(lo, w - 5))} className="border border-emerald-700 rounded px-3 py-1 text-emerald-300">−5</button>
+              <div className="text-xl font-bold text-amber-400 w-20 text-center">{wunsch} €</div>
+              <button onClick={() => setWunsch(w => Math.min(hi, w + 5))} className="border border-emerald-700 rounded px-3 py-1 text-emerald-300">+5</button>
+              <span className="text-[11px] text-emerald-600">Erwartet etwa {erwartet.toLocaleString("de-CH")} Mitglieder · ca. {euroT(erwartet * wunsch)}/Saison</span>
+            </div>
+            <button onClick={() => onStarten(wunsch)} className="bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold rounded px-4 py-2 text-xs">Mitgliedermodell einführen</button>
+          </>
+        )}
+      </div>
+    );
+  }
+  const geaendert = vm.beitragGeaendertSaison === season;
+  const faktor = mgPreisFaktor(vm.beitrag, managerDivId);
+  const stimmungsFarbe = vm.stimmung >= 65 ? "#34d399" : vm.stimmung >= 40 ? "#fbbf24" : "#f87171";
+  const naechsteMarke = MG_MEILENSTEINE.find(m => m > vm.anzahl);
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-3 gap-3">
+        <div className="border border-emerald-800 rounded p-4 text-center" style={karte}>
+          <div className="text-[11px] uppercase tracking-wider text-emerald-400/80">Vereinsmitglieder</div>
+          <div className="text-2xl font-bold text-amber-400">{vm.anzahl.toLocaleString("de-CH")}</div>
+          {naechsteMarke && <div className="text-[10px] text-emerald-600 mt-0.5">nächste Marke: {naechsteMarke.toLocaleString("de-CH")}</div>}
+        </div>
+        <div className="border border-emerald-800 rounded p-4 text-center" style={karte}>
+          <div className="text-[11px] uppercase tracking-wider text-emerald-400/80">Jahresbeitrag</div>
+          <div className="text-2xl font-bold text-amber-400">{vm.beitrag} €</div>
+          <div className="text-[10px] text-emerald-600 mt-0.5">ca. {euroT(vm.anzahl * vm.beitrag)} pro Saison</div>
+        </div>
+        <div className="border border-emerald-800 rounded p-4 text-center" style={karte}>
+          <div className="text-[11px] uppercase tracking-wider text-emerald-400/80">Stimmung</div>
+          <div className="text-2xl font-bold" style={{ color: stimmungsFarbe }}>{vm.stimmung}</div>
+          <div className="text-[10px] text-emerald-600 mt-0.5">{vm.stimmung >= 65 ? "zufrieden" : vm.stimmung >= 40 ? "gemischt" : "angespannt"}</div>
+        </div>
+      </div>
+
+      {vm.versammlung && (
+        <div>
+          <div className="text-[11px] uppercase tracking-wider text-amber-400/80 mb-1.5">Jahreshauptversammlung — Anträge</div>
+          <div className="space-y-2">
+            {vm.versammlung.antraege.map(a => (
+              <div key={a.id} className="border border-amber-400/40 rounded p-3 text-xs space-y-2" style={{ backgroundColor: "rgba(251,191,36,0.06)" }}>
+                <div className="text-amber-300 font-semibold">{a.titel}</div>
+                <div className="text-emerald-300">{a.text}</div>
+                {a.auto ? (
+                  <button onClick={() => onAntrag(a.id, true)} className="w-full border border-amber-400/50 text-amber-300 rounded py-1.5">Ergebnis zur Kenntnis nehmen</button>
+                ) : (
+                  <div className="flex gap-2">
+                    <button disabled={a.kosten && budget < a.kosten} onClick={() => onAntrag(a.id, true)} className="flex-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0b1f14] font-bold rounded py-1.5">{a.jaText}</button>
+                    <button onClick={() => onAntrag(a.id, false)} className="flex-1 border border-emerald-700 text-emerald-400 rounded py-1.5">{a.neinText}</button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          {!vm.versammlung.eigenerAntrag && vm.beitrag < hi && (
+            <div className="border border-sky-400/30 rounded p-3 mt-2 text-xs space-y-1.5" style={{ backgroundColor: "rgba(56,189,248,0.05)" }}>
+              <div className="text-sky-300 font-semibold">Eigener Antrag des Vorstands: Beitragserhöhung</div>
+              <div className="text-[11px] text-emerald-500">Die Mitglieder entscheiden. Das Ergebnis ist nicht sicher. Auch bei Zustimmung murren sie etwas, bei Ablehnung sinkt die Stimmung.</div>
+              <div className="flex gap-2">
+                {[5, 10, 15].filter(d => vm.beitrag + d <= hi).map(d => (
+                  <button key={d} onClick={() => onEigenerAntrag(vm.beitrag + d)} className="flex-1 border border-sky-400/50 text-sky-300 rounded py-1.5">auf {vm.beitrag + d} € (Prognose ca. {Math.round(mgErhoehungZustimmung(vm, vm.beitrag + d, managerDivId) * 100)} %)</button>
+                ))}
+              </div>
+            </div>
+          )}
+          {!(vm.versammlung.eigeneErledigt || []).includes("ticket") && (
+            <div className="border border-sky-400/30 rounded p-3 mt-2 text-xs space-y-1.5" style={{ backgroundColor: "rgba(56,189,248,0.05)" }}>
+              <div className="text-sky-300 font-semibold">Eigener Antrag des Vorstands: Ticketpreise erhöhen</div>
+              <div className="text-[11px] text-emerald-500">Gilt für alle Kategorien. Die Mitglieder wollen bezahlbare Tickets, bei bereits hohen Preisen sinkt die Zustimmung.</div>
+              <div className="flex gap-2">
+                {[0.05, 0.10].map(p => (
+                  <button key={p} onClick={() => onEigenerAntragArt("ticket", p)} className="flex-1 border border-sky-400/50 text-sky-300 rounded py-1.5">+{Math.round(p * 100)} % (Prognose ca. {Math.round(mgTicketZustimmung(vm, p, ticketPreisVerhaeltnis(stadion, managerDivId)) * 100)} %)</button>
+                ))}
+              </div>
+            </div>
+          )}
+          {investorGrenzeEff(vm) < INVESTOR_MAX_GESAMT && !(vm.versammlung.eigeneErledigt || []).includes("grenze") && (
+            <div className="border border-sky-400/30 rounded p-3 mt-2 text-xs space-y-1.5" style={{ backgroundColor: "rgba(56,189,248,0.05)" }}>
+              <div className="text-sky-300 font-semibold">Eigener Antrag des Vorstands: Investoren-Obergrenze anheben</div>
+              <div className="text-[11px] text-emerald-500">Aktuell höchstens {investorGrenzeEff(vm)} % extern. Mehr Spielraum für Investoren, aber die Mitglieder müssen zustimmen.</div>
+              <div className="flex gap-2">
+                {[...new Set([Math.min(INVESTOR_MAX_GESAMT, investorGrenzeEff(vm) + 10), INVESTOR_MAX_GESAMT])].map(g => (
+                  <button key={g} onClick={() => onEigenerAntragArt("grenze", g)} className="flex-1 border border-sky-400/50 text-sky-300 rounded py-1.5">auf {g} % (Prognose ca. {Math.round(mgGrenzeZustimmung(vm, g) * 100)} %)</button>
+                ))}
+              </div>
+            </div>
+          )}
+          {(vm.dauerkartenRabatt ?? 0) > 0 && !(vm.versammlung.eigeneErledigt || []).includes("dkstreichen") && (
+            <div className="border border-sky-400/30 rounded p-3 mt-2 text-xs space-y-1.5" style={{ backgroundColor: "rgba(56,189,248,0.05)" }}>
+              <div className="text-sky-300 font-semibold">Eigener Antrag des Vorstands: Dauerkarten-Rabatt streichen</div>
+              <div className="text-[11px] text-emerald-500">Aktuell {Math.round(vm.dauerkartenRabatt * 100)} % Rabatt für Mitglieder. Mehr Einnahmen, aber die Mitglieder sind selten begeistert.</div>
+              <button onClick={() => onEigenerAntragArt("dkstreichen", 0)} className="w-full border border-sky-400/50 text-sky-300 rounded py-1.5">Antrag stellen (Prognose ca. {Math.round(Math.max(0.05, Math.min(0.9, 0.38 + ((vm.stimmung ?? 60) - 50) / 150)) * 100)} %)</button>
+            </div>
+          )}
+          {stadion?.eigentum && !stadion.namensSponsor && !mgNamensrechteErlaubt(vm) && !mgNamensrechteGesperrt(vm, season) && !(vm.versammlung.eigeneErledigt || []).includes("namensrechte") && (
+            <div className="border border-sky-400/30 rounded p-3 mt-2 text-xs space-y-1.5" style={{ backgroundColor: "rgba(56,189,248,0.05)" }}>
+              <div className="text-sky-300 font-semibold">Eigener Antrag des Vorstands: Namensrechte am Stadion freigeben</div>
+              <div className="text-[11px] text-emerald-500">Bei Zustimmung kannst du Namensrechte-Angebote ohne Proteste annehmen. Bei Ablehnung ist das Thema bis zur nächsten Versammlung gesperrt.</div>
+              <button onClick={() => onEigenerAntragArt("namensrechte", 0)} className="w-full border border-sky-400/50 text-sky-300 rounded py-1.5">Antrag stellen (Prognose ca. {Math.round(mgNamensrechteZustimmung(vm) * 100)} %)</button>
+            </div>
+          )}
+          {stadion?.eigentum && !(vm.versammlung.eigeneErledigt || []).includes("ausbau") && !vm.versammlung.antraege.some(x => x.id === "ausbau") && STADION_KATEGORIEN.reduce((t, k) => t + (stadion[k]?.kapazitaet || 0), 0) < STADION_MAX_KAPAZITAET - 500 && (
+            <div className="border border-sky-400/30 rounded p-3 mt-2 text-xs space-y-1.5" style={{ backgroundColor: "rgba(56,189,248,0.05)" }}>
+              <div className="text-sky-300 font-semibold">Eigener Antrag des Vorstands: Stadionausbau unterstützen</div>
+              <div className="text-[11px] text-emerald-500">Bei Zustimmung sammeln die Mitglieder Stadionbausteine ({mgAusbauZuschuss(vm, managerDivId, 0.10).toLocaleString("de-CH")} €). Der Umbau selbst läuft im Stadion-Tab. Die Zustimmung ist höher, wenn das Stadion voll ist.</div>
+              <button onClick={() => onEigenerAntragArt("ausbau", 0)} className="w-full border border-sky-400/50 text-sky-300 rounded py-1.5">Antrag stellen (Prognose ca. {Math.round(mgAusbauZustimmung(vm, letzteAuslastung(stadion, 3)) * 100)} %)</button>
+            </div>
+          )}
+          <p className="text-[10px] text-emerald-600 mt-1">Bleibt die Versammlung bis Saisonende unbeantwortet, sinkt die Stimmung. Den eigenen Antrag kannst du nur stellen, solange noch Anträge offen sind.</p>
+        </div>
+      )}
+
+      <div className="border border-emerald-800 rounded p-4 space-y-2" style={karte}>
+        <div className="text-[11px] uppercase tracking-wider text-emerald-400/80">Beitrag senken</div>
+        <p className="text-[11px] text-emerald-600">Höhere Beiträge bringen mehr Einnahmen pro Kopf, bremsen aber das Wachstum und verärgern die Mitglieder. Ein tieferer Beitrag gewinnt Mitglieder, bringt aber weniger pro Kopf. Wirkung auf die Mitgliederzahl: {faktor >= 1 ? "fördert" : "bremst"} das Wachstum (Faktor {faktor.toFixed(2)}). Änderung höchstens einmal pro Saison. Senken kannst du direkt, Erhöhen nur per Antrag in der Jahreshauptversammlung.</p>
+        <div className="flex items-center gap-3">
+          <button disabled={geaendert || vm.beitrag <= lo} onClick={() => onBeitrag(vm.beitrag - 5)} className="border border-emerald-700 disabled:opacity-40 rounded px-3 py-1 text-emerald-300">−5 €</button>
+          {geaendert && <span className="text-[10px] text-emerald-600">In dieser Saison bereits geändert.</span>}
+        </div>
+      </div>
+
+      {(vm.beschluesse || []).length > 0 && (
+        <div className="border border-emerald-800 rounded p-4" style={karte}>
+          <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-1.5">Beschlüsse</div>
+          <div className="space-y-1">
+            {[...vm.beschluesse].reverse().map(b => <div key={b.id} className="text-[11px] text-emerald-300"><span className="text-emerald-600">{b.saison}/{String(b.saison + 1).slice(-2)}</span> · {b.text}</div>)}
+          </div>
+        </div>
+      )}
+
+      {(vm.historie || []).length > 0 && (
+        <div className="border border-emerald-800 rounded p-4" style={karte}>
+          <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-1.5">Entwicklung</div>
+          <div className="space-y-0.5">
+            {[...vm.historie].reverse().slice(0, 8).map(h => <div key={h.saison} className="text-[11px] text-emerald-300 flex justify-between"><span className="text-emerald-600">Ende {h.saison}/{String(h.saison + 1).slice(-2)}</span><span>{h.anzahl.toLocaleString("de-CH")} Mitglieder · {h.beitrag} €</span></div>)}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InvestorenView({ investoren, vereinsWert, budget, season, matchday, istLigaGeeignet, mitglieder = null, onAnnehmen, onAblehnen, onAnfragen, onRueckkauf }) {
+  const inv = investoren || { beteiligungen: [], angebote: [], sperreBis: -1, protest: null, letzteAnfrage: null };
+  const summe = investorSummeAnteil(inv);
+  const grenze = investorGrenzeEff(mitglieder);
+  const euroT = n => `${Math.round(n).toLocaleString("de-CH")} €`;
+  const farben = ["#fbbf24", "#38bdf8", "#c084fc", "#f472b6"];
+  const gesperrt = season <= (inv.sperreBis ?? -1);
+  const la = inv.letzteAnfrage;
+  const anfrageWartet = la && la.saison === season && matchday - la.md < 8;
+  const fanText = (typ, anteil) => {
+    const w = INVESTOR_TYPEN[typ].protest;
+    if (w <= 0) return "Fans begrüssen den Einstieg";
+    return w >= 0.9 ? "Fans reagieren mit scharfem Protest" : w >= 0.6 ? "Fans reagieren verärgert" : "Fans reagieren skeptisch";
+  };
+  return (
+    <div className="space-y-4">
+      <div className="border border-emerald-800 rounded p-4" style={{ backgroundColor: "var(--fm-surface)" }}>
+        <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-2">Eigentümerstruktur (50+1)</div>
+        <div className="flex h-5 rounded overflow-hidden border border-emerald-900 mb-2">
+          <div style={{ width: `${100 - summe}%`, backgroundColor: "#10b981" }} className="text-[10px] text-[#06281a] font-bold flex items-center justify-center">Verein {100 - summe} %</div>
+          {inv.beteiligungen.map((b, i) => <div key={b.id} style={{ width: `${b.anteil}%`, backgroundColor: farben[i % farben.length] }} className="text-[10px] text-[#0b1f14] font-bold flex items-center justify-center overflow-hidden">{b.anteil} %</div>)}
+        </div>
+        <p className="text-[11px] text-emerald-600">Der Verein behält immer die Stimmenmehrheit — externe Investoren dürfen zusammen höchstens {INVESTOR_MAX_GESAMT} % halten{grenze < INVESTOR_MAX_GESAMT ? <span className="text-amber-300"> — die Mitglieder haben die Obergrenze auf {grenze} % gesenkt</span> : null}. Geschätzter Vereinswert: <span className="text-emerald-300">{euroT(vereinsWert)}</span> (Kader, Stadion, Marke). Investoren reden nicht bei Transfers mit, sie erwarten sportlichen Erfolg bzw. Rendite und bekommen Dividende.</p>
+      </div>
+
+      {inv.angebote.length > 0 && (
+        <div>
+          <div className="text-[11px] uppercase tracking-wider text-amber-400/80 mb-1.5">Angebote</div>
+          <div className="space-y-2">
+            {inv.angebote.map(a => {
+              const def = INVESTOR_TYPEN[a.typ];
+              const passt = summe + a.anteil <= grenze;
+              return (
+                <div key={a.id} className="border border-amber-400/40 rounded p-3 text-xs space-y-1.5" style={{ backgroundColor: "rgba(251,191,36,0.06)" }}>
+                  <div className="text-amber-300 font-semibold">{a.name} <span className="text-emerald-600 font-normal">· {def.label}</span></div>
+                  <div className="text-emerald-300">Will {a.anteil} % für <span className="font-semibold">{euroT(a.preis)}</span></div>
+                  <div className="text-[11px] text-emerald-500">{def.beschreibung}</div>
+                  <div className="text-[11px] text-emerald-400">Erwartung: {a.ziel.text} · Dividende: {Math.round(def.ausschuettung * 100)} % des Gewinns anteilig{def.sponsoringBonus > 0 ? " · zahlt jährlich Sponsoring dazu" : ""}</div>
+                  <div className="text-[11px] text-amber-300/80">{fanText(a.typ, a.anteil)} · noch {a.restSpieltage} Spieltage gültig</div>
+                  {mitglieder && a.anteil >= MG_ABSTIMMUNG_AB_ANTEIL && <div className="text-[11px] text-sky-300">Braucht die Zustimmung der Mitglieder — Prognose ca. {Math.round(mgZustimmung(mitglieder, a) * 100)} % (über 50 % nötig, Ausgang nicht sicher).</div>}
+                  <div className="flex gap-2">
+                    <button disabled={!passt} onClick={() => onAnnehmen(a)} className="flex-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0b1f14] font-bold rounded py-1.5">Verkaufen ({a.anteil} %)</button>
+                    <button onClick={() => onAblehnen(a)} className="flex-1 border border-emerald-700 text-emerald-400 rounded py-1.5">Ablehnen</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="border border-emerald-800 rounded p-4" style={{ backgroundColor: "var(--fm-surface)" }}>
+        <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-2">Investor suchen</div>
+        {!istLigaGeeignet ? (
+          <p className="text-[11px] text-emerald-600">In dieser Liga ist der Verein für Investoren zu klein.</p>
+        ) : (
+          <>
+            <p className="text-[11px] text-emerald-600 mb-2">Investoren melden sich auch von selbst, selten. Nach einem Verkauf ist bis zur nächsten Saison Ruhe. Bei schlechter Fan-Stimmung halten sie sich zurück.</p>
+            <button disabled={gesperrt || anfrageWartet || inv.angebote.length >= 2 || grenze - summe < 5} onClick={onAnfragen} className="bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0b1f14] font-bold rounded px-3 py-1.5 text-xs">Investoren anfragen</button>
+            {gesperrt && <div className="text-[10px] text-emerald-600 mt-1.5">Gesperrt bis zur nächsten Saison (letzter Verkauf).</div>}
+            {!gesperrt && anfrageWartet && <div className="text-[10px] text-emerald-600 mt-1.5">Du hast gerade angefragt — in {8 - (matchday - la.md)} Spieltagen wieder möglich.</div>}
+            {la && la.saison === season && la.erfolg === false && <div className="text-[10px] text-red-300 mt-1.5">Keine Investoren interessiert (Fan-Stimmung, Liga oder Anteile).</div>}
+          </>
+        )}
+      </div>
+
+      {inv.beteiligungen.length > 0 && (
+        <div>
+          <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-1.5">Aktuelle Beteiligungen</div>
+          <div className="space-y-2">
+            {inv.beteiligungen.map(b => {
+              const def = INVESTOR_TYPEN[b.typ];
+              const preis = investorRueckkaufPreis(b, vereinsWert);
+              const kannKaufen = b.einstiegSaison < season && budget >= preis;
+              return (
+                <div key={b.id} className="border border-emerald-800 rounded p-3 text-xs space-y-1" style={{ backgroundColor: "var(--fm-surface)" }}>
+                  <div className="text-emerald-200 font-semibold">{b.name} <span className="text-emerald-600 font-normal">· {def.label} · {b.anteil} % · seit {b.einstiegSaison}/{String(b.einstiegSaison + 1).slice(-2)}</span></div>
+                  <div className="text-[11px] text-emerald-400">Erwartung: {b.ziel.text}{(b.zielVerfehlt || 0) > 0 ? <span className="text-red-300"> · {b.zielVerfehlt}× verfehlt</span> : null}</div>
+                  <div className="text-[11px] text-emerald-600">Bisher erhalten: Kaufpreis {euroT(b.einstiegsPreis)} · ausgeschüttet {euroT(b.summeDividende || 0)}</div>
+                  <button disabled={!kannKaufen} onClick={() => onRueckkauf(b)} className="border border-amber-400/50 text-amber-300 disabled:opacity-40 rounded px-3 py-1.5">Anteile zurückkaufen ({euroT(preis)})</button>
+                  {b.einstiegSaison >= season && <div className="text-[10px] text-emerald-600">Rückkauf erst ab der nächsten Saison möglich.</div>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BuchhaltungTabView({ saisonFinanzen, finanzenHistorie = [], season, darlehen = null, budget = 0, darlehenMax = 0, onDarlehenAufnehmen, onDarlehenTilgen }) {
   const [gewaehlteSaison, setGewaehlteSaison] = useState(season);
   const [ansicht, setAnsicht] = useState("saison");
@@ -13672,7 +14837,7 @@ function BuchhaltungTabView({ saisonFinanzen, finanzenHistorie = [], season, dar
 
 function FinanzAbrechnungView({ finanzen, live }) {
   const f = finanzen || leereSaisonFinanzen();
-  const ertragGesamt = f.ertragTicketing + (f.ertragFanartikel || 0) + (f.ertragImbiss || 0) + f.ertragTransfers + f.ertragSponsoring + (f.ertragTV || 0) + (f.ertragEuropapokal || 0) + (f.ertragLaenderspiel || 0) + (f.ertragEvents || 0) + (f.ertragFanclub || 0);
+  const ertragGesamt = f.ertragTicketing + (f.ertragFanartikel || 0) + (f.ertragImbiss || 0) + f.ertragTransfers + f.ertragSponsoring + (f.ertragTV || 0) + (f.ertragEuropapokal || 0) + (f.ertragPokal || 0) + (f.ertragLaenderspiel || 0) + (f.ertragEvents || 0) + (f.ertragFanclub || 0);
   const aufwandGesamt = f.aufwandGehalt + (f.aufwandMitarbeiterstab || 0) + (f.aufwandManagerlohn || 0) + (f.aufwandSpielerloehne || 0) + f.aufwandReisen + f.aufwandTransfers + (f.aufwandBerater || 0) + (f.aufwandFanartikel || 0) + (f.aufwandImbiss || 0) + (f.aufwandStadion || 0) + (f.aufwandStadionmiete || 0) + (f.aufwandMaterial || 0) + (f.aufwandPersonal || 0) + (f.aufwandTrainingslager || 0) + (f.aufwandJugend || 0) + (f.aufwandSicherheit || 0) + (f.aufwandBetrieb || 0) + (f.aufwandSchiedsrichter || 0) + (f.aufwandZinsen || 0) + f.aufwandSonstiges;
   const reingewinn = ertragGesamt - aufwandGesamt;
   return (
@@ -13681,12 +14846,13 @@ function FinanzAbrechnungView({ finanzen, live }) {
       <div className="text-xs text-emerald-400 font-semibold">Ertrag</div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>Ticketing</span><span>{f.ertragTicketing.toLocaleString("de-CH")} €</span></div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>Fanartikel-Verkauf</span><span>{(f.ertragFanartikel || 0).toLocaleString("de-CH")} €</span></div>
-      {(f.ertragFanclub || 0) > 0 && <div className="text-[11px] text-emerald-300 flex justify-between"><span>Fanclub-Beiträge</span><span>{(f.ertragFanclub || 0).toLocaleString("de-CH")} €</span></div>}
+      {(f.ertragFanclub || 0) > 0 && <div className="text-[11px] text-emerald-300 flex justify-between"><span>Fanclub- &amp; Mitgliedsbeiträge</span><span>{(f.ertragFanclub || 0).toLocaleString("de-CH")} €</span></div>}
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>Verkaufsstände &amp; Vereinsheim</span><span>{(f.ertragImbiss || 0).toLocaleString("de-CH")} €</span></div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>Spielerverkäufe</span><span>{f.ertragTransfers.toLocaleString("de-CH")} €</span></div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>Sponsoring</span><span>{f.ertragSponsoring.toLocaleString("de-CH")} €</span></div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>TV-Gelder</span><span>{(f.ertragTV || 0).toLocaleString("de-CH")} €</span></div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>Europapokal-Preisgeld</span><span>{(f.ertragEuropapokal || 0).toLocaleString("de-CH")} €</span></div>
+      <div className="text-[11px] text-emerald-300 flex justify-between"><span>DFB-Pokal-Prämien</span><span>{(f.ertragPokal || 0).toLocaleString("de-CH")} €</span></div>
       <div className="text-[11px] text-emerald-300 flex justify-between"><span>FIFA/UEFA-Abstellungsentschädigung</span><span>{(f.ertragLaenderspiel || 0).toLocaleString("de-CH")} €</span></div>
       {(f.ertragEvents || 0) > 0 && <div className="text-[11px] text-emerald-300 flex justify-between"><span>Konzerte & Events</span><span>{f.ertragEvents.toLocaleString("de-CH")} €</span></div>}
       <div className="text-xs text-emerald-200 font-semibold flex justify-between border-t border-emerald-900 pt-1"><span>Ertrag gesamt</span><span>{ertragGesamt.toLocaleString("de-CH")} €</span></div>
@@ -14101,7 +15267,7 @@ const SPIELREGELN_KATEGORIEN = [
       "Fünf Ligen: Oberliga → Regionalliga → 3. Liga → 2. Bundesliga → Bundesliga. Auf- und Abstieg am Saisonende, in den oberen drei Ligen zusätzlich per Relegation (Hin- und Rückspiel, bei Gleichstand Elfmeterschiessen).",
       "Betrifft die Relegation deinen Verein, werden beide Spiele einzeln gespielt. Der Saisonabschluss wartet darauf.",
       "Zwei Transferfenster: Sommer (Juni–August) und Winter (Januar). Der Kalender im Spielplan-Tab zeigt Spiele, Fenster und Trainingslager.",
-      "Alle Vereine spielen den Pokal im K.o.-System. Nur die Bundesliga erreicht den Europapokal. Beide bringen Heimspiel-Einnahmen und Preisgeld."
+      "Der DFB-Pokal hat 64 Teilnehmer: alle Vereine der Bundesliga und 2. Bundesliga, die vier stärksten Drittligisten und 24 Amateurvereine. Dein Verein ist immer dabei. Es gibt sechs Runden, das Finale wird in Berlin auf neutralem Platz gespielt, bei Gleichstand folgen Verlängerung und Elfmeterschiessen. Der Pokal bringt Heimspiel-Einnahmen und Prämien pro Runde (1. Runde ca. 212.000 €, Sieger 4,32 Mio. €). Nur die Bundesliga erreicht den Europapokal."
     ]
   },
   {
@@ -14318,7 +15484,9 @@ function aktuelleVereinsHinweise(cs) {
     if (frei) liste.push({ key: `camp-${cs.season}-${fenster.name}`, art: "camp", text: `Ein Trainingslager ist jetzt buchbar (einmal pro Saisonhälfte, gibt einen temporären Stärkebonus). Das Fenster schliesst am ${fenster.bisText}` });
   }
   (cs.kabinenKonflikte || []).forEach(k => liste.push({ key: `kabine-${k.id}`, art: "kabine", text: `Kabine: ${k.text} Noch ${k.restSpieltage} Liga-Spieltage Zeit, dann eskaliert es. Entscheide im Tab Kabine.` }));
-  (cs.gehaltsforderungen || []).forEach(f => liste.push({ key: `forderung-${f.id}`, art: "forderung", text: `${f.name} fordert ${f.gehalt.toLocaleString("de-CH")} € Jahresgehalt (${f.grund}). Noch ${f.restSpieltage} Liga-Spieltage Zeit, zu entscheiden: Tab Spielerverträge.` }));
+  if (cs.vereinsMitglieder?.versammlung) liste.push({ key: `versammlung-${cs.season}`, art: "forderung", text: `Jahreshauptversammlung: ${cs.vereinsMitglieder.versammlung.antraege.length} Anträge warten auf deine Entscheidung. Tab Verein/Fans > Mitglieder.` });
+  ((cs.investoren || {}).angebote || []).forEach(a => liste.push({ key: `investor-${a.id}`, art: "forderung", text: `${a.name} (${INVESTOR_TYPEN[a.typ]?.label}) will ${a.anteil} % am Verein kaufen. Tab Finanzen & Vermarktung > Investoren.` }));
+  (cs.gehaltsforderungen || []).forEach(f => liste.push({ key: `forderung-${f.id}`, art: "forderung", text: `${f.name} fordert ${f.gehalt.toLocaleString("de-CH")} € Jahresgehalt${f.variante === "verlaengerung" ? ` und bietet dafür ${f.verlaengerungJahre} Jahr(e) Verlängerung an` : ""} (${f.grund}). Noch ${f.restSpieltage} Liga-Spieltage Zeit, zu entscheiden: Tab Spielerverträge.` }));
   return liste;
 }
 
@@ -14474,6 +15642,7 @@ function VereinsinfosView({ careerState }) {
                 <div key={i}>
                   {NATIONALITAETEN[r.nationalitaet] || "🇩🇪"} <span className="font-semibold">{r.name}</span> ist von der Nationalmannschaft zurück
                   {r.verletzt ? <span className="text-red-700"> — hat sich dort verletzt</span> : <span className="text-emerald-800"> — kommt motiviert zurück (+Form)</span>}
+                  <span className="text-stone-500"> · {r.gespielt ? "eingesetzt" : "ohne Einsatz"}{r.muede ? `, Reisemüdigkeit −${r.muede}` : ""}</span>
                   <span className="text-amber-700"> · Abstellungsentschädigung: +{r.zahlung.toLocaleString("de-CH")} €</span>
                 </div>
               ))}
@@ -15090,7 +16259,7 @@ function NationalmannschaftView({ divisions, bundestrainerAmt, onNationalkaderSe
       {(rekordSpieler.length > 0 || rekordTorjaeger.length > 0) && (
         <div className="grid sm:grid-cols-2 gap-4 mb-4">
           <div className="border border-emerald-800 rounded p-4" style={{ backgroundColor: "var(--fm-surface)" }}>
-            <div className="text-xs uppercase tracking-wider text-emerald-400/80 mb-2">Rekord-Nationalspieler</div>
+            <div className="text-xs uppercase tracking-wider text-emerald-400/80 mb-2">Rekord-Nationalspieler (seit Amtsantritt)</div>
             {rekordSpieler.map((p, i) => (
               <div key={p.id} className="flex justify-between text-xs text-emerald-100 py-0.5"><span><span className="text-emerald-700 mr-2">{i + 1}</span>{p.name}</span><span className="text-amber-400 font-semibold">{p.laenderspiele} Spiele</span></div>
             ))}
@@ -15099,7 +16268,7 @@ function NationalmannschaftView({ divisions, bundestrainerAmt, onNationalkaderSe
             <div className="text-xs uppercase tracking-wider text-emerald-400/80 mb-2">Rekord-Torschützen (Länderspiele)</div>
             {rekordTorjaeger.length > 0 ? rekordTorjaeger.map((p, i) => (
               <div key={p.id} className="flex justify-between text-xs text-emerald-100 py-0.5"><span><span className="text-emerald-700 mr-2">{i + 1}</span>{p.name}</span><span className="text-amber-400 font-semibold">{p.laenderspielTore} Tore</span></div>
-            )) : <div className="text-xs text-emerald-700">Noch keine Länderspieltore seit Einführung der Statistik.</div>}
+            )) : <div className="text-xs text-emerald-700">Noch keine Länderspieltore seit Amtsantritt als Bundestrainer.</div>}
           </div>
         </div>
       )}
@@ -15347,7 +16516,7 @@ function RuhmeshalleView({ squad = [], season, spielerArchiv = [], saisonBilanze
       </div>
     );
   }
-  const tabs = [["rekorde", "Rekorde"], ["listen", "Bestenlisten"], ["saisons", "Saisons"], ["bilanz", "Spielerbilanz"]];
+  const tabs = [["rekorde", "Rekorde"], ["listen", "Bestenlisten"], ["saisons", "Saisons"], ["bilanz", "Spielerbilanz"], ["ehrungen", "Ehrungen"]];
   return (
     <div>
       <div className="flex flex-wrap gap-2 mb-4">
@@ -15356,6 +16525,25 @@ function RuhmeshalleView({ squad = [], season, spielerArchiv = [], saisonBilanze
             style={{ borderColor: ansicht === id ? "#fbbf24" : "#263247", color: ansicht === id ? "#fbbf24" : "#8a99b0", backgroundColor: ansicht === id ? "rgba(251,191,36,0.08)" : "transparent" }}>{label}</button>
         ))}
       </div>
+
+      {ansicht === "ehrungen" && (
+        <div className="space-y-3">
+          {(KARRIERE_DATEN.jahresWahlen || []).length === 0 && <div className="border border-emerald-800 rounded p-4 text-[11px] text-emerald-700" style={karte}>Noch keine Wahl durchgeführt. Die Spieler des Jahres werden am Saisonende gewählt.</div>}
+          {[...(KARRIERE_DATEN.jahresWahlen || [])].reverse().map(w => (
+            <div key={w.saison} className="border border-emerald-800 rounded p-3" style={karte}>
+              <div className="text-[11px] uppercase tracking-wider text-emerald-400/80 mb-1.5">Saison {sl(w.saison)}</div>
+              {["europa", "welt"].map(art => (
+                <div key={art} className="text-[11px] py-0.5">
+                  <span className="text-emerald-500">{JW_TITEL[art]}: </span>
+                  {(w[art]?.top || []).map((x, i) => (
+                    <span key={x.id} className={x.verein === teamName ? "text-amber-300 font-semibold" : "text-emerald-200"}>{i > 0 ? " · " : ""}{["🥇", "🥈", "🥉"][i]} {x.name} ({x.verein})</span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
 
       {ansicht === "rekorde" && (
         <div className="border border-emerald-800 rounded p-4" style={karte}>
@@ -15621,18 +16809,18 @@ function KarriereView({ trophaeen, saisonHistorie, teamName, profileVorname, pro
   const [ruecktrittBestaetigen, setRuecktrittBestaetigen] = useState(false);
   const ICON = {
     meisterschaft: Trophy, meisterschaft_l2: Trophy, meisterschaft_l3: Trophy, meisterschaft_rl: Trophy, meisterschaft_ol: Trophy,
-    aufstieg_meister: Medal, torschuetzenkoenig: TorjaegerkanoneIcon, pokalsieg: Trophy, europapokal: Trophy,
+    aufstieg_meister: Medal, torschuetzenkoenig: TorjaegerkanoneIcon, pokalsieg: Trophy, supercup: Trophy, europapokal: Trophy,
     wm_sieg: Trophy, em_sieg: Trophy
   };
   const FARBE = {
     meisterschaft: "text-amber-400", meisterschaft_l2: "text-slate-300", meisterschaft_l3: "text-slate-300",
     meisterschaft_rl: "text-slate-300", meisterschaft_ol: "text-slate-300", aufstieg_meister: "text-emerald-400", torschuetzenkoenig: "text-sky-400",
-    pokalsieg: "text-amber-400", europapokal: "text-sky-400", wm_sieg: "text-amber-400", em_sieg: "text-amber-400"
+    pokalsieg: "text-amber-400", supercup: "text-amber-400", europapokal: "text-sky-400", wm_sieg: "text-amber-400", em_sieg: "text-amber-400"
   };
   const TYP_NAMEN = {
     meisterschaft: "Deutscher Meister", meisterschaft_l2: "2.-Liga-Meister", meisterschaft_l3: "3.-Liga-Meister",
     meisterschaft_rl: "Regionalliga-Meister", meisterschaft_ol: "Oberliga-Meister", aufstieg_meister: "Aufstieg als Meister", torschuetzenkoenig: "Torschützenkönig",
-    pokalsieg: "DFB-Pokal-Sieger", europapokal: "Europapokal-Sieger", wm_sieg: "WM-Titel (Bundestrainer)", em_sieg: "EM-Titel (Bundestrainer)"
+    pokalsieg: "DFB-Pokal-Sieger", supercup: "DFL-Supercup-Sieger", europapokal: "Europapokal-Sieger", wm_sieg: "WM-Titel (Bundestrainer)", em_sieg: "EM-Titel (Bundestrainer)"
   };
 
   const historie = [...(saisonHistorie || [])].sort((a, b) => b.saison - a.saison);
@@ -15800,7 +16988,7 @@ function TrophaeenView({ vereinsTrophaeen, teamName, saisonHistorie }) {
     meisterschaft_ol: Trophy,
     aufstieg_meister: Medal,
     torschuetzenkoenig: TorjaegerkanoneIcon,
-    pokalsieg: Trophy,
+    pokalsieg: Trophy, supercup: Trophy,
     europapokal: Trophy,
     wm_sieg: Trophy,
     em_sieg: Trophy
@@ -15814,6 +17002,7 @@ function TrophaeenView({ vereinsTrophaeen, teamName, saisonHistorie }) {
     aufstieg_meister: "text-emerald-400 border-emerald-400/40",
     torschuetzenkoenig: "text-sky-400 border-sky-400/40",
     pokalsieg: "text-amber-400 border-amber-400/40",
+    supercup: "text-amber-400 border-amber-400/40",
     europapokal: "text-sky-400 border-sky-400/40",
     wm_sieg: "text-amber-400 border-amber-400/40",
     em_sieg: "text-amber-400 border-amber-400/40"
@@ -16785,7 +17974,7 @@ function JugendAkademieView({ abschnitt, stab, akademie, budget, managerDivId, t
   );
 }
 
-function StadionView({ stadion, budget, datum, heimspieleAnzahl, letzteHeimspielKategorien, managerDivId, saisonHistorie, teamName, onPreisSetzen, onUmbauen, onSaisonkartenVerkaufen, onNamensSponsorAnnehmen, onNamensSponsorAblehnen, onStadionNameSetzen, onInfrastrukturKaufen, onInfrastrukturWarten, onRasenSanieren, onKaufen, onEventAnnehmen, onEventAblehnen }) {
+function StadionView({ stadion, budget, datum, heimspieleAnzahl, letzteHeimspielKategorien, managerDivId, saisonHistorie, teamName, onPreisSetzen, onUmbauen, onSaisonkartenVerkaufen, dkHinweis = null, onNamensSponsorAnnehmen, namensHinweis = null, onNamensSponsorAblehnen, onStadionNameSetzen, onInfrastrukturKaufen, onInfrastrukturWarten, onRasenSanieren, onKaufen, onEventAnnehmen, onEventAblehnen }) {
   const gesamtKapazitaet = STADION_KATEGORIEN.reduce((s, k) => s + stadion[k].kapazitaet, 0);
   const gesamtSaisonkarten = STADION_KATEGORIEN.reduce((s, k) => s + (stadion.saisonkarten?.[k] || 0), 0);
   const anteil = maxSaisonkartenAnteil(managerDivId, saisonHistorie);
@@ -16879,14 +18068,16 @@ function StadionView({ stadion, budget, datum, heimspieleAnzahl, letzteHeimspiel
         </div>
       )}
 
+      {dkHinweis && <div className="text-[11px] text-sky-300 border border-sky-400/30 rounded px-3 py-1.5">{dkHinweis}</div>}
       {stadion.namensSponsorAngebot && (
         <div className="border border-amber-400/40 rounded p-4 mb-4 space-y-2" style={{ backgroundColor: "rgba(251,191,36,0.05)" }}>
           <div className="text-[11px] uppercase tracking-wider text-amber-400/80">Angebot: Stadion-Namensrechte</div>
           <p className="text-xs text-emerald-300"><span className="font-semibold text-amber-300">{stadion.namensSponsorAngebot.firma}</span> bietet <span className="text-amber-400 font-semibold">{stadion.namensSponsorAngebot.betragProJahr.toLocaleString("de-CH")} €/Jahr</span> für die Namensrechte (8 Saisons) — dein Stadion würde "{stadion.namensSponsorAngebot.firma}-Arena" heissen.</p>
           <div className="flex gap-1.5">
-            <button onClick={onNamensSponsorAnnehmen} className="flex-1 bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold text-xs rounded py-2">Annehmen</button>
+            <button disabled={!!namensHinweis?.gesperrt} onClick={onNamensSponsorAnnehmen} className="flex-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0b1f14] font-bold text-xs rounded py-2">Annehmen</button>
             <button onClick={onNamensSponsorAblehnen} className="flex-1 border border-emerald-700 text-emerald-300 text-xs rounded py-2">Ablehnen</button>
           </div>
+          {namensHinweis && <p className={`text-[11px] mt-1.5 ${namensHinweis.gesperrt ? "text-red-300" : "text-amber-300"}`}>{namensHinweis.text}</p>}
         </div>
       )}
 
@@ -17242,6 +18433,8 @@ function EuropapokalView({ europapokal, teamName }) {
         <div className="text-[11px] uppercase tracking-wider text-sky-400/80">{info.name}</div>
         <div className="text-xl font-bold text-sky-300">{phaseName}</div>
         <div className="text-[11px] text-emerald-600 mt-1">{teamName}</div>
+        {europapokal.qualiGrund && <div className="text-[11px] text-sky-400/80 mt-0.5">Qualifiziert über: {europapokal.qualiGrund}</div>}
+        {europapokal.ligaphasenPlatz && <div className="text-[11px] text-emerald-500 mt-0.5">Ligaphase abgeschlossen auf Platz {europapokal.ligaphasenPlatz} von 36</div>}
       </div>
 
       {europapokal.phase === "ligaphase" || europapokal.tabelle.sp > 0 ? (
@@ -17288,7 +18481,7 @@ function EuropapokalView({ europapokal, teamName }) {
                 <div key={t.name} className={`flex items-center gap-2 text-xs px-2 py-1 rounded ${t.eigenes ? "border border-amber-400/60" : ""}`} style={t.eigenes ? { backgroundColor: "rgba(251,191,36,0.08)" } : undefined}>
                   <span className={`w-1.5 h-1.5 rounded-full ${zoneFarbe} shrink-0`}></span>
                   <span className="text-emerald-600 w-6 text-right shrink-0">{platz}.</span>
-                  <span className={`flex-1 truncate ${t.eigenes ? "text-amber-300 font-semibold" : "text-emerald-200"}`}>{t.name}</span>
+                  <span className={`flex-1 truncate ${t.eigenes ? "text-amber-300 font-semibold" : "text-emerald-200"}`}>{t.name}{t.deutsch ? " 🇩🇪" : ""}</span>
                   <span className="text-emerald-500 shrink-0">{t.sp} Sp.</span>
                   <span className="text-emerald-400 font-mono w-10 text-right shrink-0">{t.tore}:{t.gegentore}</span>
                   <span className="text-amber-400 font-semibold w-6 text-right shrink-0">{t.pkt}</span>
@@ -17330,6 +18523,7 @@ function EuropapokalView({ europapokal, teamName }) {
       {europapokal.koGegner && ["playoff", "achtelfinale", "viertelfinale", "halbfinale"].includes(europapokal.phase) && (
         <div className="border border-amber-400/40 rounded p-3 text-xs" style={{ backgroundColor: "rgba(251,191,36,0.05)" }}>
           <div className="text-amber-300 font-semibold">Gegner: {europapokal.koGegner.name} (Stärke {europapokal.koGegner.rating})</div>
+          {europapokal.phase !== "finale" && europapokal.koGegner.heimRueckGrund && <div className="text-emerald-500 mt-1">{europapokal.koGegner.deutsch ? "🇩🇪 Deutsches Duell · " : ""}Hinspiel {europapokal.koGegner.heimRueck ? "auswärts" : "zuhause"}, Rückspiel {europapokal.koGegner.heimRueck ? "zuhause" : "auswärts"} — {europapokal.koGegner.heimRueckGrund}</div>}
           {europapokal.koHinspiel && <div className="text-emerald-500 mt-1">Hinspiel: {europapokal.koHinspiel.eigeneTore}:{europapokal.koHinspiel.gegnerTore} — Rückspiel steht noch aus</div>}
         </div>
       )}
@@ -18252,7 +19446,7 @@ function vollausbauEasterEgg(cs, managerDivId, team, season, startDatum) {
   };
 }
 
-function SponsoringView({ trikotsponsor, trikotsponsorKandidaten, aermelsponsor, aermelsponsorKandidaten, trainingsanzugsponsor, trainingsanzugsponsorKandidaten, werbebanner, budget, season, managerDivId, stadion, teamName, onAnnehmen, onAblehnen, onNamensSponsorAnnehmen, onNamensSponsorAblehnen, onTrikotAngeboteEinholen, onTrikotsponsorWaehlen, onAermelAngeboteEinholen, onAermelsponsorWaehlen, onTrainingsanzugAngeboteEinholen, onTrainingsanzugsponsorWaehlen }) {
+function SponsoringView({ trikotsponsor, trikotsponsorKandidaten, aermelsponsor, aermelsponsorKandidaten, trainingsanzugsponsor, trainingsanzugsponsorKandidaten, werbebanner, budget, season, managerDivId, stadion, teamName, onAnnehmen, onAblehnen, onNamensSponsorAnnehmen, namensHinweis = null, onNamensSponsorAblehnen, onSponsorKuendigen, onTrikotAngeboteEinholen, onTrikotsponsorWaehlen, onAermelAngeboteEinholen, onAermelsponsorWaehlen, onTrainingsanzugAngeboteEinholen, onTrainingsanzugsponsorWaehlen }) {
   const vertraege = werbebanner?.vertraege || [];
   const angebote = werbebanner?.angebote || [];
   const belegtePlaetze = vertraege.reduce((s, v) => s + (v.anzahl || 1), 0);
@@ -18263,19 +19457,25 @@ function SponsoringView({ trikotsponsor, trikotsponsorKandidaten, aermelsponsor,
   return (
     <div>
       {[
-        { titel: "Trikotsponsor", aktuell: trikotsponsor, kandidaten: trikotsponsorKandidaten, onEinholen: onTrikotAngeboteEinholen, onWaehlen: onTrikotsponsorWaehlen },
-        { titel: "Ärmelsponsor", aktuell: aermelsponsor, kandidaten: aermelsponsorKandidaten, onEinholen: onAermelAngeboteEinholen, onWaehlen: onAermelsponsorWaehlen },
-        { titel: "Trainingsanzug-Sponsor", aktuell: trainingsanzugsponsor, kandidaten: trainingsanzugsponsorKandidaten, onEinholen: onTrainingsanzugAngeboteEinholen, onWaehlen: onTrainingsanzugsponsorWaehlen }
-      ].map(({ titel, aktuell, kandidaten, onEinholen, onWaehlen }) => (
+        { slot: "trikotsponsor", titel: "Trikotsponsor", aktuell: trikotsponsor, kandidaten: trikotsponsorKandidaten, onEinholen: onTrikotAngeboteEinholen, onWaehlen: onTrikotsponsorWaehlen },
+        { slot: "aermelsponsor", titel: "Ärmelsponsor", aktuell: aermelsponsor, kandidaten: aermelsponsorKandidaten, onEinholen: onAermelAngeboteEinholen, onWaehlen: onAermelsponsorWaehlen },
+        { slot: "trainingsanzugsponsor", titel: "Trainingsanzug-Sponsor", aktuell: trainingsanzugsponsor, kandidaten: trainingsanzugsponsorKandidaten, onEinholen: onTrainingsanzugAngeboteEinholen, onWaehlen: onTrainingsanzugsponsorWaehlen }
+      ].map(({ slot, titel, aktuell, kandidaten, onEinholen, onWaehlen }) => (
         <div key={titel} className="border border-emerald-800 rounded p-4 mb-4" style={{ backgroundColor: "var(--fm-surface)" }}>
           <div className="text-xs uppercase tracking-wider text-emerald-400/80 mb-2 flex items-center gap-1.5"><Shirt size={13} /> {titel}</div>
           {aktuell ? (
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between">
               <div>
                 <div className="text-amber-300 font-semibold text-sm">{aktuell.firma}</div>
                 <div className="text-[11px] text-emerald-500">Vertrag bis Saison {aktuell.vertragBisSaison}/{(aktuell.vertragBisSaison + 1) % 100}</div>
               </div>
               <div className="text-emerald-300 text-sm font-semibold">{aktuell.betragProJahr.toLocaleString("de-CH")} €/Jahr</div>
+              {aktuell.umstritten && (
+                <div className="basis-full mt-2">
+                  <div className="text-[11px] text-red-300">⚠ Umstrittener Geldgeber ({aktuell.grund}). Du kannst dich trennen, die Vertragsstrafe beträgt eine Jahresrate ({aktuell.betragProJahr.toLocaleString("de-CH")} €).</div>
+                  <button disabled={budget < aktuell.betragProJahr} onClick={() => onSponsorKuendigen(slot)} className="mt-1 text-[11px] border border-red-400/50 text-red-300 disabled:opacity-40 rounded px-2.5 py-1.5">Vertrag auflösen</button>
+                </div>
+              )}
             </div>
           ) : kandidaten?.length > 0 ? (
             <div className="space-y-1.5">
@@ -18283,10 +19483,11 @@ function SponsoringView({ trikotsponsor, trikotsponsorKandidaten, aermelsponsor,
                 <button
                   key={k.id}
                   onClick={() => onWaehlen(k)}
-                  className="w-full flex items-center justify-between text-left text-xs border border-emerald-800 hover:border-amber-400/60 rounded px-3 py-2"
+                  className={`w-full flex flex-wrap items-center justify-between text-left text-xs border ${k.umstritten ? "border-red-500/50" : "border-emerald-800"} hover:border-amber-400/60 rounded px-3 py-2`}
                 >
                   <span className="text-emerald-100">{k.firma} <span className="text-emerald-600">· {k.laufzeit} {k.laufzeit === 1 ? "Saison" : "Saisons"}</span></span>
                   <span className="text-amber-400 font-semibold">{k.betragProJahr.toLocaleString("de-CH")} €/Jahr</span>
+                  {k.umstritten && <span className="basis-full text-[11px] text-red-300 mt-1">⚠ Umstrittener Geldgeber ({k.grund}): Fans und Mitglieder werden protestieren, Fan-Stimmung und Stimmung sinken.</span>}
                 </button>
               ))}
             </div>
@@ -18315,9 +19516,10 @@ function SponsoringView({ trikotsponsor, trikotsponsorKandidaten, aermelsponsor,
             <div className="space-y-2">
               <p className="text-xs text-emerald-300"><span className="font-semibold text-amber-300">{stadion.namensSponsorAngebot.firma}</span> bietet <span className="text-amber-400 font-semibold">{stadion.namensSponsorAngebot.betragProJahr.toLocaleString("de-CH")} €/Jahr</span> für die Namensrechte (8 Saisons) — dein Stadion würde "{stadion.namensSponsorAngebot.firma}-Arena" heissen.</p>
               <div className="flex gap-1.5">
-                <button onClick={onNamensSponsorAnnehmen} className="flex-1 bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold text-xs rounded py-2">Annehmen</button>
+                <button disabled={!!namensHinweis?.gesperrt} onClick={onNamensSponsorAnnehmen} className="flex-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0b1f14] font-bold text-xs rounded py-2">Annehmen</button>
                 <button onClick={onNamensSponsorAblehnen} className="flex-1 border border-emerald-700 text-emerald-300 text-xs rounded py-2">Ablehnen</button>
               </div>
+              {namensHinweis && <p className={`text-[11px] mt-1.5 ${namensHinweis.gesperrt ? "text-red-300" : "text-amber-300"}`}>{namensHinweis.text}</p>}
             </div>
           ) : (
             <div className="text-emerald-600 text-xs">Kein Namenssponsor aktiv — Stadion heisst aktuell "{stadionAnzeigeName(stadion, teamName)}".</div>
@@ -18427,6 +19629,47 @@ function TeamRepairScreen({ profile, careerState, setCareerState }) {
 
 // Pressekonferenz nach dem Spieltag: 2 Fragen nacheinander, je 4 Antwortmöglichkeiten. Effekte
 // werden gesammelt und erst nach der letzten Frage angewendet (siehe onPressekonferenzAntwort).
+function JahresWahlGala({ wahl, managerTeam, onClose }) {
+  const sl = sn => `${sn}/${String(sn + 1).slice(-2)}`;
+  const medaille = ["🥇", "🥈", "🥉"];
+  const Karte = ({ art }) => {
+    const top = wahl[art]?.top || [];
+    const sieger = top[0];
+    if (!sieger) return null;
+    const eigen = x => x.verein === managerTeam;
+    return (
+      <div className="border border-amber-400/50 rounded-lg p-4" style={{ backgroundColor: "rgba(251,191,36,0.06)" }}>
+        <div className="text-[11px] uppercase tracking-wider text-amber-400/80 mb-2">{art === "europa" ? "🏆 " : "🌍 "}{JW_TITEL[art]} {sl(wahl.saison)}</div>
+        <div className="text-xl font-bold text-amber-300">{sieger.name}</div>
+        <div className="text-[11px] text-emerald-400">{sieger.posName || sieger.pos} · {sieger.alter} Jahre · Stärke {sieger.rating} · {sieger.verein}{eigen(sieger) ? " · DEIN SPIELER 🎉" : ""}</div>
+        {sieger.gruende.length > 0 && <div className="text-[11px] text-emerald-300 mt-1.5">{sieger.gruende.join(" · ")}</div>}
+        <div className="mt-3 space-y-1">
+          {top.map((x, i) => (
+            <div key={x.id} className={`flex justify-between text-[11px] ${eigen(x) ? "text-amber-300" : "text-emerald-200"}`}>
+              <span>{medaille[i]} {x.name} <span className="text-emerald-600">· {x.verein}{x.nation ? ` · ${x.nation}` : ""}</span></span>
+              <span className="text-emerald-500">{x.punkte.toLocaleString("de-CH", { maximumFractionDigits: 1 })} Pkt.</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+  return (
+    <div className="min-h-screen text-emerald-50 flex items-center justify-center p-4 font-mono" style={{ background: "var(--fm-bg)" }}>
+      <div className="w-full max-w-2xl space-y-4">
+        <div className="text-center">
+          <div className="text-xs uppercase tracking-widest text-amber-400/80">Gala zum Saisonende</div>
+          <div className="text-lg font-bold text-amber-300">Die Spieler des Jahres {sl(wahl.saison)}</div>
+          <div className="text-[11px] text-emerald-600">Gewertet: Liga, Titel, Europapokal{wahl.turnier ? ` und ${wahl.turnier.name}` : ""}. {wahl.turnier && !wahl.turnier.mitEchtemErgebnis ? `Das ${wahl.turnier.name}-Abschneiden der Nationen ist geschätzt. ` : ""}Der Europapokal anderer Vereine ist geschätzt.</div>
+        </div>
+        <Karte art="europa" />
+        <Karte art="welt" />
+        <button onClick={onClose} className="w-full bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold rounded py-2.5 text-sm">Weiter zur neuen Saison</button>
+      </div>
+    </div>
+  );
+}
+
 function PressekonferenzModal({ pressekonferenz, onAntwort }) {
   const frage = pressekonferenz.fragen[pressekonferenz.aktuellerIndex];
   if (!frage) return null;
@@ -18466,9 +19709,31 @@ function PressekonferenzModal({ pressekonferenz, onAntwort }) {
    ÜBER / IMPRESSUM — Version, Updates, Neuigkeiten, Impressum, Datenschutz, Lizenzen
    ========================================================================= */
 const APP_VERSION = "1.0";
-const APP_BUILD = 194; // MUSS mit der Zahl in CACHE_NAME ("fussball-manager-v137") in sw.js übereinstimmen
-const APP_BUILD_DATUM = "26.11.2026, 18:50";
+const APP_BUILD = 216; // MUSS mit der Zahl in CACHE_NAME ("fussball-manager-v137") in sw.js übereinstimmen
+const APP_BUILD_DATUM = "30.11.2026, 14:00";
 const APP_NEUIGKEITEN = [
+  { build: 216, titel: "Marktwerte: Topstars werden teurer", text: "Neue Marktwert-Formel für Bundesliga und 2. Liga: Der Wert wächst mit jedem Ratingpunkt um einen festen Prozentsatz. Ein Rating-80-Spieler kostet in der Bundesliga rund 8 Mio €, bei Rating 90 rund 24 Mio €, ein Weltstar (99) rund 65 Mio €. Das gilt für Käufe wie Verkäufe, Leihgebühren und Angebote. Jüngere Spieler mit hohem Potenzial sind bis 60 % teurer, ältere Spieler verlieren schrittweise an Wert (ab 33 Jahren nur noch 40 %). Die unteren Ligen bleiben vorerst auf der bisherigen Skala (abgestimmt auf das Startkapital); der Vereinswert für Investoren ist unverändert." },
+  { build: 215, titel: "Länderspiele: Nationalität, Einsatz, Reisemüdigkeit", text: "Die Einberufung hängt jetzt von der Nationalität ab: je stärker die Nation, desto höher die Hürde (Deutschland etwa Rating 74), schwächere Nationen berufen schon Spieler mit tieferem Rating ein. Ob der Spieler wirklich spielt, wird gewürfelt; wer gespielt hat, hat ein höheres Verletzungsrisiko als ein Ersatzspieler (Herbstfenster mit zwei Spielen höher als die kurzen Fenster). Nach der Rückkehr sind Spieler müde: Europa −4, Afrika −8, Übersee −14 Frische (ohne Einsatz 60 %)." },
+  { build: 214, titel: "DFB-Pokal: Ticket-Teilung und Verlängerung", text: "Die Ticketeinnahmen eines Pokalspiels werden wie im echten DFB-Pokal zwischen Heim- und Gastverein geteilt (hälftig, der genaue Schlüssel ist geschätzt): Als Gastgeber behältst du die Hälfte, als Gast bekommst du die Hälfte der Heimeinnahmen des Gegners. Im Finale auf neutralem Platz gibt es weiterhin keine Ticketeinnahmen. Eine Verlängerung kostet jetzt mehr Kraft (+33 % Belastung) und erhöht das Verletzungsrisiko leicht." },
+  { build: 213, titel: "Karten & Sperren je Wettbewerb, Vorlagenkönig", text: "Gelbe Karten und Sperren zählen jetzt wie im echten Fussball getrennt je Wettbewerb: Liga und DFB-Pokal sperren bei der 5. Gelben Karte, der Europapokal bei der 3., 5. und 7.; eine Rote Karte sperrt im Wettbewerb, in dem sie fiel. Ein Spieler kann also in der Liga gesperrt sein und im Pokal spielen. Neu: Vorlagenkönig der Liga (zählt nur Ligaspiele, wie der Torschützenkönig)." },
+  { build: 212, titel: "Europapokal: Heimrecht & deutsche Klubs, DFL-Supercup, Testspiele", text: "Europapokal: Hin-/Rückspiel nach Ligaphasen-Platz (Gesetzte haben das Rückspiel zuhause), im Finale Reisekosten und Fanartikel der mitgereisten Fans; andere deutsche Klubs spielen mit echter Kaderstärke im Feld mit (🇩🇪) und können als K.o.-Gegner zugelost werden (deutsches Duell). Neu: DFL-Supercup (Meister gegen Pokalsieger) als erstes Spiel der Vorbereitung mit Titel und Prämie (Prämienhöhe geschätzt). Testspiele: Karten bleiben folgenlos, eine eingespielte Elf festigt die Eingespieltheit, kleines Verletzungsrisiko (bei Rotation geringer), Gegner wählbar (Ligakonkurrent, Amateurverein, ab 2. Liga Auslandsklub mit Gage bzw. Reisekosten und Antrittsgeld). Korrektur: Heim/Gast im Europapokal-Spielverlauf waren vertauscht." },
+  { build: 211, titel: "Pressekonferenz: Fragen zu DFB-Pokal und Europapokal", text: "Neue Pressefragen während der Saison. DFB-Pokal: Amateurgegner in der 1. Runde, Pokalsensation (als Amateurverein einen Profi eliminiert), Blamage gegen einen Unterklassigen, Zittersieg nach Verlängerung/Elfmeterschiessen, Halbfinale, Finale und Prämien. Europapokal: grosser Gegner, grosser Abend, Debakel, Ende der Ligaphase (direkt Achtelfinale, Zwischenrunde, Aus), K.o.-Runde überstanden oder ausgeschieden. Die wichtigsten Ereignisse lösen direkt eine Pressekonferenz aus." },
+  { build: 210, titel: "DFB-Pokal: Prämien, Verlängerung, 64er-Feld, Finale in Berlin", text: "Der DFB-Pokal bringt jetzt Prämien (Quelle: DFB 2025/26): Teilnahme 1. Runde ca. 212.000 €, Einzug in 2. Runde 424.000 €, Achtelfinale 848.000 €, Viertelfinale 1,70 Mio. €, Halbfinale 3,39 Mio., Finalist 2,88 Mio., Sieger 4,32 Mio. €. Bei Gleichstand gibt es Verlängerung vor dem Elfmeterschiessen. Das Feld hat wie real 64 Teilnehmer (Bundesliga, 2. Bundesliga, die vier besten Drittligisten, 24 Amateurvereine), ohne Freilose; Amateure treffen in Runde 1 auf Profis. Dein Verein ist immer dabei. Es gibt sechs Runden, das Finale findet neutral in Berlin statt (wie ein Auswärtsspiel mit Reisekosten, ohne Heimvorteil). Ausserdem: ein Fehler beim Marker «Pokalfinale verloren» ist behoben." },
+  { build: 209, titel: "Europapokal: Rangliste entscheidet, feste Klubstärken, neue Qualifikationsregeln", text: "Nach der Ligaphase entscheidet der Platz in der 36er-Rangliste (1-8 Achtelfinale, 9-24 Zwischenrunde, ab 25 ausgeschieden). Jeder Gegner hat eine feste Grundstärke (Real Madrid ist stark, kleinere Klubs schwächer), die Ligaphase wird aus Töpfen gelost, in späteren K.o.-Runden treffen wir eher auf stärkere Klubs. Deutsche Vereine aus den Spielligen (z.B. Hertha) tauchen nicht mehr als Gegner auf. Qualifikation neu: Titelverteidiger der Champions League und Sieger der Europa League spielen wieder Champions League, der Conference-League-Sieger Europa League. Ist der Pokalsieger schon über die Liga qualifiziert, geht der Platz an den nächsten Verein der Tabelle (Conference League). Im Europapokal-Tab steht, worüber du qualifiziert bist." },
+  { build: 208, titel: "Trennung von umstrittenen Sponsoren", text: "Läuft ein umstrittener Sponsor (Trikot, Ärmel, Trainingsanzug), fordern die Mitglieder in der Jahreshauptversammlung die Trennung (Vertragsstrafe: eine Jahresrate). Zustimmen hebt Stimmung und Fan-Stimmung deutlich, Ablehnen belastet beides. Du kannst dich auch jederzeit im Sponsoring-Tab selbst trennen. Gilt für Sponsoren, die ab diesem Build abgeschlossen werden." },
+  { build: 207, titel: "Sponsor-Proteste über mehrere Spieltage", text: "Nimmst du einen umstrittenen Sponsor an, protestieren die Fans nicht nur einmalig: Während der nächsten Heimspiele gibt es Transparente und Sprechchöre, die die Fan-Stimmung zusätzlich belasten (wie bei Investoren-Einstiegen)." },
+  { build: 206, titel: "Umstrittene Sponsoren deutlich gekennzeichnet", text: "Umstrittene Sponsorenangebote sind jetzt vor der Wahl klar erkennbar: roter Rahmen und Warnzeile mit Grund (z.B. Rüstungsindustrie, Glücksspiel) und den erwarteten Folgen." },
+  { build: 205, titel: "Dauerkarten-Rabatt für Mitglieder & umstrittene Sponsoren", text: "Mitglieder können in der Jahreshauptversammlung einen Rabatt auf Dauerkarten beantragen (ca. jedes vierte Mitglied kauft eine; der Rabatt senkt die Saisonkarten-Einnahmen, hebt aber die Stimmung). Du kannst den Rabatt später per eigenem Antrag streichen lassen. Bei Trikot-, Ärmel- und Trainingsanzug-Sponsoren tauchen manchmal umstrittene Geldgeber (Wetten, Rüstung, Kohle usw.) mit deutlich höherem Angebot auf. Nimmst du sie an, protestieren Fans und Mitglieder." },
+  { build: 204, titel: "Jahreshauptversammlung: Stadion & Namensrechte", text: "Ist das Stadion regelmässig ausverkauft, beantragen die Mitglieder eine Erweiterung und sammeln Stadionbausteine für den Ausbau. Zusätzlich kannst du als eigene Anträge den Stadionausbau unterstützen lassen und den Verkauf der Namensrechte freigeben lassen. Ohne Beschluss der Mitglieder lösen Namensrechte-Verkäufe Proteste aus, nach einer Ablehnung sind sie bis zur nächsten Versammlung gesperrt." },
+  { build: 203, titel: "Jahreshauptversammlung: Ticketpreise & Investoren-Obergrenze", text: "Neue Anträge in der Jahreshauptversammlung: Sind die Ticketpreise deutlich über dem Richtwert, fordern die Mitglieder eine Senkung um 10 %. Bei vielen Investoren oder schlechter Stimmung beantragen sie eine Obergrenze für externe Beteiligungen (bestehende bleiben, neue Angebote beachten die Grenze). Als eigene Anträge des Vorstands kannst du Ticketpreiserhöhungen (+5 / +10 %) und das Anheben einer beschlossenen Investoren-Obergrenze zur Abstimmung stellen, mit Prognose und Zufall." },
+  { build: 202, titel: "Jahreshauptversammlung: Entlastung & Beitragsantrag", text: "Neu in der Jahreshauptversammlung: Die Mitglieder stimmen über die Entlastung des Vorstands ab (abhängig von Stimmung, Tabellenlage und Trainer-Zufriedenheit; verweigerte Entlastung belastet Stimmung, Fans und Trainer). Beitragserhöhungen gehen jetzt nur noch per eigenem Antrag in der Versammlung, die Mitglieder stimmen mit Prognose und etwas Zufall ab. Senken bleibt direkt möglich." },
+  { build: 201, titel: "Jahreshauptversammlung zum Jahresende", text: "Die Mitgliederversammlung findet jetzt wie beim FC Bayern gegen Jahresende statt (ab 15. November) und heisst Jahreshauptversammlung." },
+  { build: 200, titel: "Vereinsmitglieder & Mitgliederversammlung", text: "Neuer Reiter Verein/Fans > Mitglieder. Sobald der Fanclub gross genug ist (ab der zweiten Saison), kannst du ein Mitgliedermodell einführen: Jahresbeitrag frei einstellbar (einmal pro Saison änderbar), Einnahmen laufen mit den Fanclub-Beiträgen in die Buchhaltung. Die Mitgliederzahl wächst mit Erfolg, Stimmung und Marke und sinkt bei hohem Beitrag, Abstieg und Protest gegen Investoren. Einmal pro Saison gegen Jahresende (ab 15. November, wie beim FC Bayern) tagt die Jahreshauptversammlung mit Anträgen, über die du entscheidest. Investoren-Einstiege ab 15 % brauchen die Zustimmung der Mitglieder — bei Ablehnung scheitert der Deal. Dazu Mitgliederrekorde und drei neue Pressefragen." },
+  { build: 199, titel: "Investoren (50+1)", text: "Neuer Reiter Finanzen & Vermarktung > Investoren. Investoren (Finanzinvestor, Konzernpartner, Staatsfonds, lokale Unternehmer) melden sich selten von selbst oder auf Anfrage und wollen bis zu 49 % am Verein kaufen — du behältst immer die Stimmenmehrheit. Sofort Geld, dafür Dividende am Saisonende, Erwartungen (z.B. Platz 6, Klassenerhalt, positives Ergebnis; verfehlt belastet die Trainer-Zufriedenheit), Fan-Protest je nach Investor und drei neue Pressefragen. Anteile lassen sich ab der nächsten Saison zurückkaufen. Investoren reden nicht bei Transfers mit." },
+  { build: 198, titel: "Pressekonferenz: Lohnforderungen", text: "Vier neue Pressefragen rund um Lohnforderungen und Verlängerungen: eine offene Forderung, ein Lohn-gegen-Verlängerung-Angebot, ein Wechselwunsch nach abgelehnter Forderung und die Frage nach dem Präzedenzfall, wenn du jemandem mehr Lohn zugestanden hast. Sie kommen nur, wenn die Lage gerade passt." },
+  { build: 197, titel: "Realistischere Lohnforderungen", text: "Spieler fordern nur noch, wenn ihr Vertrag mindestens ein Jahr gelaufen ist und höchstens 2 Jahre Restlaufzeit hat (Ausnahme: sie verdienen weit unter Wert). Je kürzer der Vertrag, desto eher melden sie sich. Nach einer Forderung gilt eine Sperre bis zur nächsten Saison. Neu: Spieler können Lohn gegen Verlängerung anbieten (1–2 Jahre, dafür etwas weniger Lohn). Du kannst annehmen, ablehnen oder mit «nur Lohn, ohne Verlängerung» kontern — das nimmt er nicht immer an. Wird eine Forderung bei nur noch einem Jahr Vertrag abgelehnt, kann der Spieler einen Wechsel suchen." },
+  { build: 196, titel: "Spieler des Jahres: Europa & Welt", text: "Am Saisonende gibt es eine Gala mit der Wahl zum «Spieler des Jahres Europa» und zum «Weltfussballer» (Top 3 je Wahl). Gewertet werden Liga, Titel, Europapokal und in Turnierjahren WM/EM. Bei knappem Vorsprung kann auch Platz 2 oder 3 gewinnen. Die Auszeichnungen stehen im Spielerprofil und in der Ruhmeshalle (neuer Reiter «Ehrungen»), bleiben auch nach Verkauf oder Karriereende erhalten und erhöhen den Marktwert (+5 % je Titel, höchstens +20 %). Hinweis: Europapokal anderer Vereine und andere Nationen bei WM/EM werden nach Stärke geschätzt." },
+  { build: 195, titel: "Rückholen ablehnen, DFB-Rekordliste & Trainer-Empfehlungen", text: "Rückholen: Bei Rückkaufoptionen und ehemaligen Eigengewächsen gibt es jetzt «Nicht interessiert» — der Spieler verschwindet von der Liste. Trainer-Verkaufsempfehlungen: Wer nach dem letzten Spieltag verkauft wurde, taucht nicht mehr als Verkaufswunsch des Trainers auf. Ausserdem: Die Rekord-Nationalspieler zeigten nur Spieler deines eigenen Vereins, weil eine Einberufung als Länderspiel gezählt wurde. Jetzt zählen nur wirklich bestrittene Länderspiele (aus Spielen als Bundestrainer), für alle deutschen Spieler aller Vereine. Die Liste gilt seit Amtsantritt." },
   { build: 194, titel: "Absolventen-Register", text: "Jeder Akademie-Absolvent steht jetzt dauerhaft mit Namen in einem Register, auch nach Verkauf, Abgang, Karriereende oder wenn er verdrängt wurde und keinen Verein mehr hat. In der Liste «Absolventen insgesamt» erscheinen auch diese Ehemaligen mit letzter bekannter Stärke, Alter und Status (Karriereende, ohne Verein, zuletzt bei X). Nur Absolventen aus der Zeit vor dieser Änderung, deren Name nicht mehr gespeichert ist, werden als Zahl vermerkt." },
   { build: 193, titel: "Absolventen anklickbar", text: "In der Jugendabteilung sind «Absolventen im Kader» und «Absolventen insgesamt» jetzt antippbar. Die Liste zeigt jeden Absolventen mit Position, Alter, Stärke, Ort (Profikader, Jugendmannschaft, verliehen oder bei einem anderen Verein) und Vertragsende; ein Tipp auf einen Spieler öffnet seine komplette Detailansicht. «Im Kader» zählt jetzt auch alle Jugendmannschaften (U19 bis U7), «insgesamt» zusätzlich verkaufte und verliehene Absolventen; nicht mehr auffindbare werden als Zahl vermerkt." },
   { build: 192, titel: "Leihe nach dem letzten Spieltag", text: "Wer nach dem letzten Spieltag verliehen wird (z.B. ein frisch hochgezogener Jugendspieler), bleibt jetzt für die ganze neue Saison beim Leihverein und kehrt erst am Ende der neuen Saison zurück. Vorher wäre die Leihe schon beim Saisonwechsel wieder vorbei gewesen." },
@@ -19062,7 +20327,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
   const [spieltagPopup, setSpieltagPopup] = useState(null); // { spieltag, ligaName, ergebnisse } | null
   const [saisonAbschliessenBestaetigt, setSaisonAbschliessenBestaetigt] = useState(false);
   const [autoSkipAktiv, setAutoSkipAktiv] = useState(false);
-  const { spielerArchiv = [], saisonBilanzen = [], vereinsRekorde = null, kabinenKonflikte = [], kabinenLog = [], chronik = [], divisions, season, coach, budget, winterpauseGenommen = false, trainingslager = { vorrunde: false, rueckrunde: false }, campBonus = null, letzteEinnahmen = null, jugend = { investition: null, termine: [] }, philosophie = "ausgeglichen", philosophiePaket = "ballbesitz", philosophiePaketSeitSaison = null, interimTrainer = null, trainerVorschlaege = null, trainerZufriedenheit = 70, pokal = null, trophaeen = [], saisonHistorie = [], trikotsponsor = null, werbebanner = { vertraege: [], angebote: [] }, saisonFinanzen = null, darlehen = null, vorstandHistorie = [], gehaltsforderungen = [], schuetzenManuell = false, stab: stabRoh = { assistent: null, torwart: null, defensive: null, stuermer: null, standard: null, mental: null, scout: null, arzt: null, platzwart: null, material: null, marketing: null, unterhalt: null, psychologe: null, akademieleiter: null, jugendtrainer: null, jugendtrainer17: null, jugendtrainer15: null, jugendtrainer13: null, jugendkoordinator: null, ernaehrung: null }, kapitaenId = null, elfmeterSchuetzeId = null, freistossSchuetzeId = null, ziele = null, anzahlSaisonsImAmt = 0, managerVertrag = null, jobAngebot = null, sponsorenAbschluesseDieseSaison = 0, fanshop = initialerFanshop(), imbiss = initialerImbissstand(), vereinsheim = initialerVereinsheim(), trainerZiele = null, letzteHeimspielKategorien = null, eingehendeAngebote = [], trainingsmaterial = initialesTrainingsmaterial(), testspiele = { vorsaison: [], winter: null }, letzteVerletzungen = null, naechsteSpielerLohnzahlung = null, fanclub = { groesse: 500, aktivitaeten: [], anliegen: null }, tvGeldProSpieltag = 0, europapokal = null, verkaufsliste = [], laenderspielPause = null, laenderspielFensterErledigt = [], trainingsschwerpunkt = "trainer", belastung = "trainer", akademie = { level: 0, umbau: null, absolventenGesamt: 0 }, letzterJahresbericht = null, markenwert = 50, marketingKampagnen = {}, karriereAufstiege = 0, karriereAbstiege = 0, letztesEreignis = null, transferAblehnungen = {}, transferGesperrt = {}, vertragAblehnungen = {}, vertragGesperrt = {}, vertragAblehnungenSaison = null, letzteElfDesTages = null, pressekonferenz = null, letzteVertragsablaeufe = null, pressekonferenzenDieseSaison = 0, bankrottWarnstufe = 0, budgetKrise = null, spielerSchwerpunkt = {}, aermelsponsor = null, trainingsanzugsponsor = null, aermelsponsorKandidaten = null, trainingsanzugsponsorKandidaten = null, trikotsponsorKandidaten = null, vereinsinfosGelesenAmDatum = null, sternTransferBoost = null, vereinsHistorien = {}, dfbAngebot = false, dfbAbgang = null, dfbSperreBis = 0, nationenOffsets = {}, bundestrainerAmt = null, letzteStartelfIds = [], eingespieltheitStreak = 0, spielHistorie = [], relegationsspiel = null, karriereEntlassungen = [], zwangsentlassung = null, spielerberaterAngebote = [], eingespieltheitStreakMaxDieseSaison = 0, spielerberaterVerpflichtungenDieseSaison = 0, ehemaligeEigengewaechse = [], meineAusgeliehenenSpieler = [], managerReputation = 25, markenwertStartSaison = null, turnierspiel = null, jugendliga = null, jugendKader = [], jugendDivId = "U19T3", letztesJugendligaErgebnis = null, letzteJugendbeforderung = null, pressefragenGestelltDieseSaison = [], pressearchiv = [], jugendbefoerderungenDieseSaison = 0, fanshopHistorie = [], imbissHistorie = [], finanzenHistorie = [], letztesU19Highlight = null, letzteMarketingAblauf = null, abgelehnteVerkaufsvorschlaege = [], letzterAufstieg = false, letzterAbstieg = false, letzterVereinswechselAngebot = null, letzterSpielerauftrittVerkauf = null, letzteU19Freistellung = null, letzteTopspielerVerlaengerung = null, beraterVerlaengerungsAngebote = [], jugendliga17 = null, jugendKader17 = [], jugendDivId17 = "U17T3", letztesJugendliga17Ergebnis = null, letztesU17Highlight = null, letzteU17NachU19Befoerderung = null, letzterTitelverteidigerMalus = null, wartetAufNachfolgerEffekt = null, letzteTrainerEingewoehnung = null, rotationsprinzipAktiv = false, rotationsStufe = "behutsam", jugendliga15 = null, jugendKader15 = [], jugendDivId15 = "U15T3", letztesJugendliga15Ergebnis = null, letztesU15Highlight = null, letzteU15NachU17Befoerderung = null, jugendliga13 = null, jugendKader13 = [], jugendDivId13 = "U13T3", letztesJugendliga13Ergebnis = null, letztesU13Highlight = null, letzteU13NachU15Befoerderung = null, letzterMeistertitelPK = null, letzterTorschuetzenkoenigPK = null, letzterPokalsiegPK = null, letzterEuropapokalsiegPK = null, letzterPokalFinaleVerlorenPK = null, letzterEuropapokalFinaleVerlorenPK = null, letzterWmEmSiegPK = null, letzterWmEmFinalVerlorenPK = null, pokalFinaleVerlorenDieseSaisonMarker = false, europapokalFinaleVerlorenDieseSaisonMarker = false, jugendliga11 = null, jugendKader11 = [], letztesU11Highlight = null, letzteU11NachU13Befoerderung = null, letztesJugendliga11Ergebnis = null, jugendliga9 = null, jugendKader9 = [], letztesU9Highlight = null, letzteU9NachU11Befoerderung = null, letztesJugendliga9Ergebnis = null, jugendKader7 = [], letzteU7NachU9Befoerderung = null, personalabteilungen = { juniorassistenten: "minimal", sicherheit: "minimal", medizin: "minimal", sichtung: "minimal", platzpflege: "minimal" }, naechstePersonalabteilungenLohnzahlung = null, ruecktritt = null, marktwertSnapshots = {}, antraege = { offen: [], aktiv: [], gestellt: {} } } = careerState;
+  const { letztesPokalPKEreignis = null, letztesEuroPKEreignis = null, vereinsMitglieder = null, investoren = { beteiligungen: [], angebote: [], sperreBis: -1, protest: null, anfrageMd: -99 }, vertragsStempel = {}, forderungSperren = {}, jahresWahlen = [], letzteJahresWahl = null, spielerArchiv = [], saisonBilanzen = [], vereinsRekorde = null, kabinenKonflikte = [], kabinenLog = [], chronik = [], divisions, season, coach, budget, winterpauseGenommen = false, trainingslager = { vorrunde: false, rueckrunde: false }, campBonus = null, letzteEinnahmen = null, jugend = { investition: null, termine: [] }, philosophie = "ausgeglichen", philosophiePaket = "ballbesitz", philosophiePaketSeitSaison = null, interimTrainer = null, trainerVorschlaege = null, trainerZufriedenheit = 70, pokal = null, trophaeen = [], saisonHistorie = [], trikotsponsor = null, werbebanner = { vertraege: [], angebote: [] }, saisonFinanzen = null, darlehen = null, vorstandHistorie = [], gehaltsforderungen = [], schuetzenManuell = false, stab: stabRoh = { assistent: null, torwart: null, defensive: null, stuermer: null, standard: null, mental: null, scout: null, arzt: null, platzwart: null, material: null, marketing: null, unterhalt: null, psychologe: null, akademieleiter: null, jugendtrainer: null, jugendtrainer17: null, jugendtrainer15: null, jugendtrainer13: null, jugendkoordinator: null, ernaehrung: null }, kapitaenId = null, elfmeterSchuetzeId = null, freistossSchuetzeId = null, ziele = null, anzahlSaisonsImAmt = 0, managerVertrag = null, jobAngebot = null, sponsorenAbschluesseDieseSaison = 0, fanshop = initialerFanshop(), imbiss = initialerImbissstand(), vereinsheim = initialerVereinsheim(), trainerZiele = null, letzteHeimspielKategorien = null, eingehendeAngebote = [], trainingsmaterial = initialesTrainingsmaterial(), testspiele = { vorsaison: [], winter: null }, letzteVerletzungen = null, naechsteSpielerLohnzahlung = null, fanclub = { groesse: 500, aktivitaeten: [], anliegen: null }, tvGeldProSpieltag = 0, europapokal = null, verkaufsliste = [], laenderspielPause = null, laenderspielFensterErledigt = [], trainingsschwerpunkt = "trainer", belastung = "trainer", akademie = { level: 0, umbau: null, absolventenGesamt: 0 }, letzterJahresbericht = null, markenwert = 50, marketingKampagnen = {}, karriereAufstiege = 0, karriereAbstiege = 0, letztesEreignis = null, transferAblehnungen = {}, transferGesperrt = {}, vertragAblehnungen = {}, vertragGesperrt = {}, vertragAblehnungenSaison = null, letzteElfDesTages = null, pressekonferenz = null, letzteVertragsablaeufe = null, pressekonferenzenDieseSaison = 0, bankrottWarnstufe = 0, budgetKrise = null, spielerSchwerpunkt = {}, aermelsponsor = null, trainingsanzugsponsor = null, aermelsponsorKandidaten = null, trainingsanzugsponsorKandidaten = null, trikotsponsorKandidaten = null, vereinsinfosGelesenAmDatum = null, sternTransferBoost = null, vereinsHistorien = {}, dfbAngebot = false, dfbAbgang = null, dfbSperreBis = 0, nationenOffsets = {}, bundestrainerAmt = null, letzteStartelfIds = [], eingespieltheitStreak = 0, spielHistorie = [], relegationsspiel = null, karriereEntlassungen = [], zwangsentlassung = null, spielerberaterAngebote = [], eingespieltheitStreakMaxDieseSaison = 0, spielerberaterVerpflichtungenDieseSaison = 0, ehemaligeEigengewaechse = [], meineAusgeliehenenSpieler = [], managerReputation = 25, markenwertStartSaison = null, turnierspiel = null, jugendliga = null, jugendKader = [], jugendDivId = "U19T3", letztesJugendligaErgebnis = null, letzteJugendbeforderung = null, pressefragenGestelltDieseSaison = [], pressearchiv = [], jugendbefoerderungenDieseSaison = 0, fanshopHistorie = [], imbissHistorie = [], finanzenHistorie = [], letztesU19Highlight = null, letzteMarketingAblauf = null, abgelehnteVerkaufsvorschlaege = [], letzterAufstieg = false, letzterAbstieg = false, letzterVereinswechselAngebot = null, letzterSpielerauftrittVerkauf = null, letzteU19Freistellung = null, letzteTopspielerVerlaengerung = null, beraterVerlaengerungsAngebote = [], jugendliga17 = null, jugendKader17 = [], jugendDivId17 = "U17T3", letztesJugendliga17Ergebnis = null, letztesU17Highlight = null, letzteU17NachU19Befoerderung = null, letzterTitelverteidigerMalus = null, wartetAufNachfolgerEffekt = null, letzteTrainerEingewoehnung = null, rotationsprinzipAktiv = false, rotationsStufe = "behutsam", jugendliga15 = null, jugendKader15 = [], jugendDivId15 = "U15T3", letztesJugendliga15Ergebnis = null, letztesU15Highlight = null, letzteU15NachU17Befoerderung = null, jugendliga13 = null, jugendKader13 = [], jugendDivId13 = "U13T3", letztesJugendliga13Ergebnis = null, letztesU13Highlight = null, letzteU13NachU15Befoerderung = null, letzterMeistertitelPK = null, letzterTorschuetzenkoenigPK = null, letzterPokalsiegPK = null, letzterEuropapokalsiegPK = null, letzterPokalFinaleVerlorenPK = null, letzterEuropapokalFinaleVerlorenPK = null, letzterWmEmSiegPK = null, letzterWmEmFinalVerlorenPK = null, pokalFinaleVerlorenDieseSaisonMarker = false, europapokalFinaleVerlorenDieseSaisonMarker = false, jugendliga11 = null, jugendKader11 = [], letztesU11Highlight = null, letzteU11NachU13Befoerderung = null, letztesJugendliga11Ergebnis = null, jugendliga9 = null, jugendKader9 = [], letztesU9Highlight = null, letzteU9NachU11Befoerderung = null, letztesJugendliga9Ergebnis = null, jugendKader7 = [], letzteU7NachU9Befoerderung = null, personalabteilungen = { juniorassistenten: "minimal", sicherheit: "minimal", medizin: "minimal", sichtung: "minimal", platzpflege: "minimal" }, naechstePersonalabteilungenLohnzahlung = null, ruecktritt = null, marktwertSnapshots = {}, antraege = { offen: [], aktiv: [], gestellt: {} } } = careerState;
   // Effektiver Stab: laufende Investitionen erhöhen die Stärke der Mitarbeiter, die sie betreiben (siehe effektiverStab).
   // Wird ein Stab in den Spielstand geschrieben, immer stabRohMitglied() bzw. stabRoh verwenden.
   const stab = effektiverStab(stabRoh, antraege, careerState.datum);
@@ -19070,7 +20335,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
   PREIS_SAISON = season;
   MARKEN_NEUTRAL = markenwertNeutral(findManagerDivision(divisions, profile.team) || managerDivId);
   ROTATIONS_STUFE_GLOBAL = effektiveRotationsStufe(rotationsStufe, coach);
-  KARRIERE_DATEN = { spielerArchiv, chronik, eigeneIds: new Set(((divisions || {})[findManagerDivision(divisions, profile.team)]?.squads?.[profile.team] || []).map(q => q.id)), season, snapshots: marktwertSnapshots, divId: findManagerDivision(divisions, profile.team) };
+  KARRIERE_DATEN = { spielerArchiv, chronik, eigeneIds: new Set(((divisions || {})[findManagerDivision(divisions, profile.team)]?.squads?.[profile.team] || []).map(q => q.id)), season, snapshots: marktwertSnapshots, divId: findManagerDivision(divisions, profile.team), jahresWahlen: careerState.jahresWahlen || [] };
   // Marktwert-Schnappschuss je eigenem Spieler (Saisonstart bzw. Verpflichtung) als Grundlage für den Trendpfeil
   useEffect(() => {
     const dId = findManagerDivision(divisions, profile.team);
@@ -19225,7 +20490,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     const testDatenListe = division.matchday === 0 ? kopfzeileVorsaisonTestDaten : kopfzeileWinterTestDaten;
     const simDatum = testDatenListe[offenesTestspielIndex];
     const anzeigeDatum = (simDatum && simDatum <= datum) ? datum : simDatum;
-    naechsterGegnerInfo = { typ: "testspiel", gegner: offenesTestspielAnzeige.gegner, heim: true, datumAnzeige: anzeigeDatum };
+    naechsterGegnerInfo = { typ: "testspiel", supercup: !!offenesTestspielAnzeige.supercup, gegner: offenesTestspielAnzeige.gegner, heim: offenesTestspielAnzeige.heim !== false, datumAnzeige: anzeigeDatum };
   } else if (europaSpielHeute && europapokal) {
     // Europapokal hat oberste Priorität, sobald an diesem Spieltag tatsächlich ein Europapokal-Spiel
     // ansteht (erkennbar am selben Trigger, der auch den "CL-/EL-/ECL-Spiel austragen"-Button zeigt).
@@ -19235,7 +20500,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     } else if (europapokal.koGegner) {
       // Hinspiel = Heimspiel für den Manager, Rückspiel = Auswärtsspiel (siehe K.-o.-Simulation) —
       // erkennbar daran, ob das Hinspiel-Ergebnis schon vorliegt.
-      const istHinspiel = !europapokal.koHinspiel;
+      const istHinspiel = europapokal.koHinspiel ? !!europapokal.koGegner.heimRueck : !europapokal.koGegner.heimRueck;
       // K.o.-Runden haben keinen vorab feststehenden Referenztermin (siehe Kalenderlogik) — genau wie
       // dort wird deshalb das aktuelle Datum verwendet, sobald ein Gegner feststeht.
       naechsterGegnerInfo = { typ: "europapokal", gegner: europapokal.koGegner.name, heim: europapokal.phase === "finale" ? null : istHinspiel, label: EUROPAPOKAL_NAMEN[europapokal.wettbewerb].kurz, datumAnzeige: datum };
@@ -19263,8 +20528,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
   const zufriedenheitsBonus = coach ? (trainerZufriedenheit - 70) / 15 : 0;
   const aktuelleFormation = useMemo(() => waehleFormation(philosophie, coach?.stil), [philosophie, coach]);
   const aktuelleStartelf = useMemo(
-    () => wendeRotationsprinzipAn(waehleStartelf(division.squads[profile.team], aktuelleFormation, effektiveRotationsStufe(rotationsStufe, coach)), rotationsprinzipAktiv, datum),
-    [division.squads, profile.team, aktuelleFormation, rotationsprinzipAktiv, datum, rotationsStufe, coach]
+    () => wendeRotationsprinzipAn(waehleStartelf(squadFuerWettbewerb(division.squads[profile.team], naechsterGegnerInfo?.typ === "europapokal" ? "euro" : naechsterGegnerInfo?.typ === "pokal" ? "pokal" : naechsterGegnerInfo?.typ === "testspiel" ? "test" : "liga"), aktuelleFormation, effektiveRotationsStufe(rotationsStufe, coach)), rotationsprinzipAktiv, datum),
+    [division.squads, naechsterGegnerInfo?.typ, profile.team, aktuelleFormation, rotationsprinzipAktiv, datum, rotationsStufe, coach]
   );
   const taktikBrauchtAktion = aktuelleStartelf.elf.some(sp => sp.gespielterPos && sp.gespielterPos !== sp.pos);
   const formationsBonus = (aktuelleStartelf.staerke - teamStrength(division.squads[profile.team])) * 0.6;
@@ -19304,7 +20569,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
   // Sicherheitsnetz: bestehende Spielstände ohne Pokal (vor diesem Feature) sofort nachrüsten
   useEffect(() => {
     if (!pokal) {
-      const neuerPokal = initialerPokal(divisions);
+      const neuerPokal = initialerPokal(divisions, profile.team);
       setCareerState(cs => (cs.pokal ? cs : { ...cs, pokal: neuerPokal, trophaeen: cs.trophaeen || [] }));
     }
   }, [pokal]);
@@ -19549,9 +20814,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     const offenesWinterSpiel = (testspiele.winter || []).find(t => !t.ergebnis);
     const offenesTestspiel = offenesVorsaisonSpiel || offenesWinterSpiel;
     if (offenesTestspiel) {
-      const eigenesSquad = division.squads[profile.team];
-      const gegnerSquad = division.squads[offenesTestspiel.gegner];
-      const { tHeim, tGast, schwachstelle, neuesSquad, ereignisse, gegnerEreignisse } = simuliereTestspiel(eigenesSquad, gegnerSquad, formation);
+      const eigenesSquad = squadFuerWettbewerb(division.squads[profile.team], "test");
+      const gegnerSquad = division.squads[offenesTestspiel.gegner] || Object.values(divisions).map(d => d.squads?.[offenesTestspiel.gegner]).find(Boolean) || null;
+      const gegnerStaerkeTest = gegnerSquad ? teamStrength(gegnerSquad) : (offenesTestspiel.rating || 60);
+      const { tHeim, tGast, schwachstelle, neuesSquad: neuesSquadRoh, ereignisse, gegnerEreignisse } = simuliereTestspiel(eigenesSquad, gegnerSquad, formation, gegnerStaerkeTest);
       const { elf: testStartelf } = waehleStartelf(eigenesSquad, formation);
       const spielerDesSpieltagesTestRoh = bestimmeSpielerDesSpieltages({ tore: ereignisse.torSpieler, vorlagen: ereignisse.vorlagenSpieler }, testStartelf, tGast, { tore: gegnerEreignisse.torSpieler, vorlagen: gegnerEreignisse.vorlagenSpieler });
       const spielerDesSpieltagesTest = spielerDesSpieltagesTestRoh && !testStartelf.some(p => p.id === spielerDesSpieltagesTestRoh.id)
@@ -19559,18 +20825,34 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
         : spielerDesSpieltagesTestRoh;
       const neuesDatum = addTage(datum, 7);
       const istVorsaisonSpiel = !!offenesVorsaisonSpiel;
+      const istSuper = !!offenesTestspiel.supercup;
+      const testArt = offenesTestspiel.art || "liga";
+      const testAuswaerts = offenesTestspiel.heim === false;
+      const supElfmeter = istSuper && tHeim === tGast;
+      const supGewonnen = istSuper ? (tHeim > tGast || (supElfmeter && Math.random() < 0.5 + (teamStrength(eigenesSquad) - gegnerStaerkeTest) / 100)) : false;
+      const supPraemie = istSuper ? (supGewonnen ? SUPERCUP_PRAEMIE.sieger : SUPERCUP_PRAEMIE.verlierer) : 0;
+      // Verletzungsrisiko im Testspiel (bei Rotation und gegen Amateure geringer)
+      const verletzungsChanceTest = (rotationsprinzipAktiv ? 0.006 : 0.012) * (testArt === "amateur" ? 0.5 : 1);
+      const testVerletzte = [];
+      testStartelf.forEach(sp => { if (!sp.verletzung && Math.random() < verletzungsChanceTest) testVerletzte.push({ id: sp.id, name: sp.name, verletzung: wuerfleVerletzung(stab.arzt?.rating || 0) }); });
+      const neuesSquad = testVerletzte.length ? neuesSquadRoh.map(sp => { const v = testVerletzte.find(x => x.id === sp.id); return v ? { ...sp, verletzung: v.verletzung } : sp; }) : neuesSquadRoh;
+      // Testspiele festigen Abläufe: eine eingespielte Elf (mind. 8 von 11 wie zuletzt) verlängert die Eingespieltheits-Serie, sonst bleibt sie unverändert
+      const testElfIds = testStartelf.map(sp => sp.id);
+      const testUeberlappung = testElfIds.filter(id => letzteStartelfIds.includes(id)).length;
+      const neuerStreakTest = testUeberlappung >= 8 ? eingespieltheitStreak + 1 : eingespieltheitStreak;
+      const neueLetzteElfTest = letzteStartelfIds.length ? letzteStartelfIds : testElfIds;
 
       // Auch Testspiele finden im eigenen Stadion statt und verkaufen Tickets, Fanartikel, Verkaufsstände
       // und Vereinsheim — allerdings mit spürbar tieferer Grundauslastung (kein Pflichtspiel-Reiz), dafür
       // zieht ein attraktiver/bekannter Gegner spürbar mehr Zuschauer an als sonst.
       const eigenesStadionTest = division.stadien[profile.team];
       const platzVorherTest = sortedTable(division.table).findIndex(t => t.name === profile.team) + 1;
-      const gegnerAttraktivitaetTest = berechneGegnerAttraktivitaet(teamStrength(gegnerSquad), teamStrength(eigenesSquad));
+      const gegnerAttraktivitaetTest = berechneGegnerAttraktivitaet(gegnerStaerkeTest, teamStrength(eigenesSquad));
       const testEinnahmenRoh = berechneHeimspielEinnahmen(eigenesStadionTest, platzVorherTest, division.teams.length, false, gegnerAttraktivitaetTest, { tierId: managerDivId, markenwert });
       // Testspiele ziehen generell deutlich weniger als Pflichtspiele — Zuschauerzahl und Ticketpreis werden gedämpft
-      const testDaempfung = 0.45;
+      const testDaempfung = testAuswaerts ? 0 : (istSuper ? 1 : 0.45);
       const testZuschauer = Math.round(testEinnahmenRoh.zuschauer * testDaempfung);
-      const testTicketEinnahmen = Math.round(testEinnahmenRoh.ticketeinnahmen * testDaempfung * 0.6); // günstigere Testspiel-Tickets
+      const testTicketEinnahmen = Math.round(testEinnahmenRoh.ticketeinnahmen * testDaempfung * (istSuper ? 1 : 0.6)); // günstigere Testspiel-Tickets
       const { neuerFanshop: neuerFanshopTest0, einnahmen: testFanartikelEinnahmen } = verkaufeFanartikel(fanshop, testZuschauer, 1, 1, managerDivId, trikotBoostFaktor);
       const standeAnzahlTest = Math.max(2, Math.round(eigenesStadionTest.kapazitaet / 2500));
       const { neuerImbiss: neuerImbissTest0, einnahmen: testImbissEinnahmen } = verkaufeImbiss(imbiss, testZuschauer, standeAnzahlTest, 1, managerDivId);
@@ -19585,26 +20867,34 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       // Dieselben Spieltagskosten wie bei einem Liga-Heimspiel — auch ein Testspiel im eigenen Stadion
       // braucht Ordner, Einlasskontrolle und einen Schiedsrichter.
       const sicherheitskostenGezahltTest = Math.round(testZuschauer * (SICHERHEITSKOSTEN_PRO_ZUSCHAUER[managerDivId] || 0.05));
-      const schiedsrichterkostenGezahltTest = SCHIEDSRICHTER_LIGA_KOSTEN_PRO_HEIMSPIEL[managerDivId] || 150;
+      const schiedsrichterkostenGezahltTest = testAuswaerts ? 0 : (SCHIEDSRICHTER_LIGA_KOSTEN_PRO_HEIMSPIEL[managerDivId] || 150);
+      // Auslandsklub: im Heimspiel verlangt der Gegner eine Gage (40 % der Ticketeinnahmen), auswärts fallen Reisekosten an,
+      // dafür zahlt der Gastgeber ein Antrittsgeld (30 % der Ticketeinnahmen, die ein Heimspiel gebracht hätte)
+      const testReisekosten = (testAuswaerts && testArt === "ausland") ? berechneEuroAuswaertsspielKosten(managerDivId, eigenesStadionTest, platzVorherTest, division.teams.length).kosten : 0;
+      const testAntrittsgeld = (testAuswaerts && testArt === "ausland") ? Math.round(testEinnahmenRoh.ticketeinnahmen * 0.45 * 0.6 * 0.3) : 0;
+      const testGage = (!testAuswaerts && testArt === "ausland") ? Math.round(testTicketEinnahmen * 0.4) : 0;
 
       setCareerState(cs => {
-        const aktualisiereListe = liste => (liste || []).map(t => t.id === offenesTestspiel.id ? { ...t, ergebnis: { tHeim, tGast }, schwachstelle } : t);
+        const aktualisiereListe = liste => (liste || []).map(t => t.id === offenesTestspiel.id ? { ...t, ergebnis: { tHeim, tGast, elfmeter: supElfmeter, sieger: istSuper ? (supGewonnen ? profile.team : offenesTestspiel.gegner) : null }, schwachstelle } : t);
         return {
           ...cs,
           datum: neuesDatum,
-          budget: cs.budget + testTicketEinnahmen + testFanartikelEinnahmen + testImbissEinnahmen + testVereinsheimEinnahmen - sicherheitskostenGezahltTest - schiedsrichterkostenGezahltTest - nachbestellKostenTest + berechnePassiveWocheneinnahmen(eigenesStadionTest),
-          divisions: { ...cs.divisions, [managerDivId]: { ...cs.divisions[managerDivId], squads: { ...cs.divisions[managerDivId].squads, [profile.team]: spielerDesSpieltagesTest && testStartelf.some(p => p.id === spielerDesSpieltagesTest.id) ? erhoeheMotmZaehler(neuesSquad, spielerDesSpieltagesTest.id) : neuesSquad, ...(spielerDesSpieltagesTest && !testStartelf.some(p => p.id === spielerDesSpieltagesTest.id) ? { [offenesTestspiel.gegner]: erhoeheMotmZaehler(gegnerSquad, spielerDesSpieltagesTest.id) } : {}) } } },
+          budget: cs.budget + testTicketEinnahmen + testFanartikelEinnahmen + testImbissEinnahmen + testVereinsheimEinnahmen + supPraemie + testAntrittsgeld - testGage - testReisekosten - sicherheitskostenGezahltTest - schiedsrichterkostenGezahltTest - nachbestellKostenTest + berechnePassiveWocheneinnahmen(eigenesStadionTest),
+          divisions: { ...cs.divisions, [managerDivId]: { ...cs.divisions[managerDivId], squads: { ...cs.divisions[managerDivId].squads, [profile.team]: spielerDesSpieltagesTest && testStartelf.some(p => p.id === spielerDesSpieltagesTest.id) ? erhoeheMotmZaehler(neuesSquad, spielerDesSpieltagesTest.id) : neuesSquad, ...(spielerDesSpieltagesTest && gegnerSquad && division.squads[offenesTestspiel.gegner] && !testStartelf.some(p => p.id === spielerDesSpieltagesTest.id) ? { [offenesTestspiel.gegner]: erhoeheMotmZaehler(gegnerSquad, spielerDesSpieltagesTest.id) } : {}) } } },
           fanshop: neuerFanshopTest,
+          eingespieltheitStreak: neuerStreakTest,
+          letzteStartelfIds: neueLetzteElfTest,
+          trophaeen: supGewonnen ? [...(cs.trophaeen || []), { saison: season, verein: profile.team, typ: "supercup", text: "DFL-Supercup-Sieger" }] : cs.trophaeen,
           imbiss: neuerImbissTest,
           vereinsheim: neuesVereinsheimTest,
           testspiele: {
             vorsaison: istVorsaisonSpiel ? aktualisiereListe(cs.testspiele.vorsaison) : cs.testspiele.vorsaison,
             winter: istVorsaisonSpiel ? cs.testspiele.winter : aktualisiereListe(cs.testspiele.winter)
           },
-          letzterTestspielBericht: { gegner: offenesTestspiel.gegner, tHeim, tGast, schwachstelle, zuschauer: testZuschauer, einnahmen: testTicketEinnahmen + testFanartikelEinnahmen + testImbissEinnahmen + testVereinsheimEinnahmen, tore: ereignisse.torSpieler, vorlagen: ereignisse.vorlagenSpieler, gelb: ereignisse.gelbeSpieler, rot: ereignisse.rotSpieler, motm: spielerDesSpieltagesTest },
+          letzterTestspielBericht: { supercup: istSuper, supElfmeter, supGewonnen, supPraemie, testArt, testAuswaerts, testReisekosten, testAntrittsgeld, testGage, verletzte: testVerletzte.map(v => ({ name: v.name, art: v.verletzung.art, tage: v.verletzung.gesamtTage })), gegner: offenesTestspiel.gegner, tHeim, tGast, schwachstelle, zuschauer: testZuschauer, einnahmen: testTicketEinnahmen + testFanartikelEinnahmen + testImbissEinnahmen + testVereinsheimEinnahmen, tore: ereignisse.torSpieler, vorlagen: ereignisse.vorlagenSpieler, gelb: ereignisse.gelbeSpieler, rot: ereignisse.rotSpieler, motm: spielerDesSpieltagesTest },
           spielHistorie: [...(cs.spielHistorie || []), {
-            wettbewerb: "Testspiel", spieltag: null,
-            heim: profile.team, gast: offenesTestspiel.gegner, tHeim, tGast, istHeim: true,
+            wettbewerb: istSuper ? "DFL-Supercup" : "Testspiel", spieltag: null,
+            heim: testAuswaerts ? offenesTestspiel.gegner : profile.team, gast: testAuswaerts ? profile.team : offenesTestspiel.gegner, tHeim: testAuswaerts ? tGast : tHeim, tGast: testAuswaerts ? tHeim : tGast, istHeim: !testAuswaerts,
             torSpieler: ereignisse.torSpieler, gelbeSpieler: ereignisse.gelbeSpieler, rotSpieler: ereignisse.rotSpieler,
             formation: formation.name,
             zuschauer: testZuschauer,
@@ -19612,7 +20902,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             ausgaben: sicherheitskostenGezahltTest + schiedsrichterkostenGezahltTest,
             datum: neuesDatum
           }],
-          letzteEinnahmen: {
+          letzteEinnahmen: testAuswaerts ? null : {
             typ: "heim", zuschauer: testZuschauer, auslastung: testEinnahmenRoh.auslastung * testDaempfung,
             ticketeinnahmen: testTicketEinnahmen, fanartikeleinnahmen: testFanartikelEinnahmen, imbisseinnahmen: testImbissEinnahmen + testVereinsheimEinnahmen,
             gesamt: testTicketEinnahmen + testFanartikelEinnahmen + testImbissEinnahmen + testVereinsheimEinnahmen,
@@ -19655,6 +20945,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             ertragTicketing: (cs.saisonFinanzen?.ertragTicketing || 0) + testTicketEinnahmen,
             ertragFanartikel: (cs.saisonFinanzen?.ertragFanartikel || 0) + testFanartikelEinnahmen,
             ertragImbiss: (cs.saisonFinanzen?.ertragImbiss || 0) + testImbissEinnahmen + testVereinsheimEinnahmen,
+            ertragEvents: (cs.saisonFinanzen?.ertragEvents || 0) + supPraemie + testAntrittsgeld,
+            aufwandReisen: (cs.saisonFinanzen?.aufwandReisen || 0) + testReisekosten + testGage,
             aufwandSicherheit: (cs.saisonFinanzen?.aufwandSicherheit || 0) + sicherheitskostenGezahltTest,
             aufwandSchiedsrichter: (cs.saisonFinanzen?.aufwandSchiedsrichter || 0) + schiedsrichterkostenGezahltTest,
             aufwandFanartikel: (cs.saisonFinanzen?.aufwandFanartikel || 0) + nbFanTest.kosten,
@@ -19682,7 +20974,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       }
 
       if (heutigesSpiel) {
-        const eigenesSquad = division.squads[profile.team];
+        const eigenesSquad = squadFuerWettbewerb(division.squads[profile.team], "euro");
         const euroBonus = begrenzeBonus(coachBonus + zufriedenheitsBonus + (campBonus ? campBonus.wert : 0) + formBonus + assistentBonus + standardBonus + trainingsBonus + teamgeistBonus + eingespieltheitBonus) + formationsBonus;
         // "Englische Woche" wie im echten Fussball: Europapokalspiele finden unter der Woche statt,
         // das Ligaspiel am Wochenende bleibt in DERSELBEN Kalenderwoche bestehen — das Datum wird hier
@@ -19719,7 +21011,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           const { elf, bank } = waehleStartelf(squadNachEuroSpiel, formation);
           const spielerkreis = [...elf, ...waehleEinwechslungen(bank, rotationsprinzipAktiv)];
           const ereignisse = simuliereEreignisse(spielerkreis, tore, standardInfoEuro, rot);
-          squadNachEuroSpiel = wendeEreignisseUndKartenAn(squadNachEuroSpiel, ereignisse);
+          squadNachEuroSpiel = wendeEreignisseUndKartenAn(squadNachEuroSpiel, ereignisse, false, "euro");
           letzteEuroEreignisse = ereignisse;
         };
 
@@ -19822,8 +21114,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `${gegner.heim ? profile.team : gegner.name} ${tHeim}:${tGast} ${gegner.heim ? gegner.name : profile.team}`, geld: geldZuwachs, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
           euroHistorienEintrag = {
             wettbewerb: `Europapokal (${europapokal.wettbewerb})`, spieltag: null,
-            heim: gegner.heim ? gegner.name : profile.team, gast: gegner.heim ? profile.team : gegner.name,
-            tHeim, tGast, istHeim: !gegner.heim,
+            heim: gegner.heim ? profile.team : gegner.name, gast: gegner.heim ? gegner.name : profile.team,
+            tHeim, tGast, istHeim: !!gegner.heim,
             torSpieler: letzteEuroEreignisse.torSpieler, gelbeSpieler: letzteEuroEreignisse.gelbeSpieler, rotSpieler: letzteEuroEreignisse.rotSpieler,
             formation: formation.name,
             zuschauer: letzteEuroHeimEinnahmenDetails ? letzteEuroHeimEinnahmenDetails.zuschauer : null,
@@ -19832,8 +21124,9 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             datum: neuesDatum
           };
           if (neuerSpieltag >= EURO_LIGAPHASE_SPIELE[europapokal.wettbewerb]) {
-            const ausgang = bestimmeLigaphasenErgebnis(neueTabelle.pkt, europapokal.wettbewerb);
-            neuerEuropapokal = { ...europapokal, spieltag: neuerSpieltag, tabelle: neueTabelle, ergebnisse: neueErgebnisse, restfeld: neuesRestfeld, phase: ausgang === "achtelfinale" ? "achtelfinale" : ausgang === "playoff" ? "playoff" : "ausgeschieden", ausgeschiedenIn: ausgang === "ausgeschieden" ? "Ligaphase" : null };
+            const ligaphasenPlatz = berechneEuroRangliste({ tabelle: neueTabelle, restfeld: neuesRestfeld }, profile.team).findIndex(t => t.eigenes) + 1;
+            const ausgang = bestimmeLigaphasenErgebnis(ligaphasenPlatz);
+            neuerEuropapokal = { ...europapokal, spieltag: neuerSpieltag, tabelle: neueTabelle, ergebnisse: neueErgebnisse, restfeld: neuesRestfeld, ligaphasenPlatz, phase: ausgang === "achtelfinale" ? "achtelfinale" : ausgang === "playoff" ? "playoff" : "ausgeschieden", ausgeschiedenIn: ausgang === "ausgeschieden" ? "Ligaphase" : null };
           } else {
             neuerEuropapokal = { ...europapokal, spieltag: neuerSpieltag, tabelle: neueTabelle, ergebnisse: neueErgebnisse, restfeld: neuesRestfeld };
           }
@@ -19858,8 +21151,33 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
               const rangliste = berechneEuroRangliste(europapokal, profile.team);
               rangliste.slice(0, 8).forEach(t => bereitsGetroffen.add(t.name));
             }
-            const gegner = generiereEuroGegner(europapokal.wettbewerb, 1, [bereich[0] + staerkeAufschlag, Math.min(99, bereich[1] + staerkeAufschlag)], `${rundenLabel}-${season}-${profile.team}-${Math.floor(Math.random() * 1000000)}`, bereitsGetroffen)[0];
-            neuerEuropapokal.koGegner = gegner;
+            let gegner = generiereEuroGegner(europapokal.wettbewerb, 1, bereich, `${rundenLabel}-${season}-${profile.team}-${Math.floor(Math.random() * 1000000)}`, bereitsGetroffen, { playoff: 1, achtelfinale: 0.85, viertelfinale: 0.65, halbfinale: 0.5, finale: 0.35 }[rundenLabel] || 1)[0];
+            const eigenPlatzKo = europapokal.ligaphasenPlatz || 99;
+            const direktKo = (europapokal.koVerlauf || []).length === 0;
+            // Deutsches Duell: ein anderer deutscher Klub aus dem Feld kann in Zwischenrunde/Achtelfinale zugelost werden
+            const deutscheImFeld = (europapokal.restfeld || []).filter(t => t.deutsch && !bereitsGetroffen.has(t.name));
+            if (deutscheImFeld.length && (rundenLabel === "playoff" || rundenLabel === "achtelfinale")) {
+              const rl = berechneEuroRangliste(europapokal, profile.team);
+              const platzVon = n => rl.findIndex(t => t.name === n) + 1;
+              const kand = deutscheImFeld.filter(t => {
+                const pl = platzVon(t.name);
+                if (rundenLabel === "playoff") return eigenPlatzKo <= 16 ? (pl >= 17 && pl <= 24) : (pl >= 9 && pl <= 16);
+                return direktKo ? (pl >= 9 && pl <= 24) : (pl >= 1 && pl <= 8);
+              });
+              const chanceDuell = (rundenLabel === "achtelfinale" && direktKo) ? 0.35 : 0.5;
+              if (kand.length && Math.random() < chanceDuell) {
+                const dt = kand[Math.floor(Math.random() * kand.length)];
+                gegner = { name: dt.name, rating: dt.rating, heim: true, deutsch: true };
+              }
+            }
+            // Hin-/Rückspiel nach Ligaphasen-Platz: gesetzte Klubs haben das Rückspiel zuhause
+            const heimRueckKo = rundenLabel === "playoff" ? eigenPlatzKo <= 16
+              : rundenLabel === "achtelfinale" ? direktKo
+              : Math.random() < 0.5;
+            const heimRueckGrund = rundenLabel === "playoff" ? (eigenPlatzKo <= 16 ? `Platz ${eigenPlatzKo} in der Ligaphase: gesetzt, Rückspiel zuhause` : `Platz ${eigenPlatzKo} in der Ligaphase: ungesetzt, Hinspiel zuhause`)
+              : rundenLabel === "achtelfinale" ? (direktKo ? `Direkt qualifiziert (Platz ${eigenPlatzKo}): Rückspiel zuhause` : "Zwischenrunden-Sieger: Hinspiel zuhause")
+              : "Auslosung";
+            neuerEuropapokal.koGegner = { ...gegner, heimRueck: heimRueckKo, heimRueckGrund };
           }
           const gegner = neuerEuropapokal.koGegner;
           if (heutigesSpiel.typ === "finale") {
@@ -19868,6 +21186,17 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             const { heim: tHeim, gast: tGast, heimRot } = simulateMatch(sEigen, gegner.rating);
             erfasseEuroSpielerEreignisse(tHeim, heimRot);
             euroGegentoreDiesesSpiel = tGast;
+            // Finale auf neutralem Platz: Reisekosten, dafür verkaufen die mitgereisten Fans (bis 20'000) Fanartikel
+            erfasseEuroAuswaertsKosten();
+            {
+              const finaleFans = Math.min(division.stadien[profile.team].kapazitaet, 20000);
+              const { neuerFanshop: fsFinale, einnahmen: fanFinale } = verkaufeFanartikel(neuerFanshopEuro, finaleFans, 0.8, 1, managerDivId, trikotBoostFaktor);
+              const nbFinale = nachbestellen(fsFinale, FANARTIKEL_TYPEN);
+              neuerFanshopEuro = nbFinale.neuerState;
+              nachbestellKostenEuroFanshop += nbFinale.kosten;
+              nachbestellKostenEuro += nbFinale.kosten;
+              euroFanartikelEinnahmen += fanFinale;
+            }
             let sieger = tHeim > tGast ? profile.team : tGast > tHeim ? gegner.name : null;
             let elfmeter = false;
             if (!sieger) { elfmeter = true; sieger = Math.random() < 0.5 + (sEigen - gegner.rating) / 100 ? profile.team : gegner.name; }
@@ -19877,8 +21206,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             if (!gewonnen) europapokalFinaleVerlorenNeu = true;
           euroHistorienEintrag = {
             wettbewerb: `Europapokal (${europapokal.wettbewerb})`, spieltag: null,
-            heim: gegner.heim ? gegner.name : profile.team, gast: gegner.heim ? profile.team : gegner.name,
-            tHeim, tGast, istHeim: !gegner.heim,
+            heim: profile.team, gast: gegner.name,
+            tHeim, tGast, istHeim: true,
             torSpieler: letzteEuroEreignisse.torSpieler, gelbeSpieler: letzteEuroEreignisse.gelbeSpieler, rotSpieler: letzteEuroEreignisse.rotSpieler,
             formation: formation.name,
             zuschauer: letzteEuroHeimEinnahmenDetails ? letzteEuroHeimEinnahmenDetails.zuschauer : null,
@@ -19892,21 +21221,24 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             };
           } else {
             const istHinspiel = heutigesSpiel.leg === 0;
-            const { heim: tHeim, gast: tGast, heimRot, gastRot } = istHinspiel ? simulateMatch(teamStrength(eigenesSquad) + euroBonus, gegner.rating) : simulateMatch(gegner.rating, teamStrength(eigenesSquad) + euroBonus);
-            const eigeneTore = istHinspiel ? tHeim : tGast;
-            const eigeneRot = istHinspiel ? heimRot : gastRot;
+            // Heimrecht: Hinspiel zuhause, ausser der Gegner war gesetzt (dann Rückspiel zuhause)
+            const eigenHeim = istHinspiel ? !gegner.heimRueck : !!gegner.heimRueck;
+            const { heim: tHeim, gast: tGast, heimRot, gastRot } = eigenHeim ? simulateMatch(teamStrength(eigenesSquad) + euroBonus, gegner.rating) : simulateMatch(gegner.rating, teamStrength(eigenesSquad) + euroBonus);
+            const paarungsText = eigenHeim ? `${profile.team} ${tHeim}:${tGast} ${gegner.name}` : `${gegner.name} ${tHeim}:${tGast} ${profile.team}`;
+            const eigeneTore = eigenHeim ? tHeim : tGast;
+            const eigeneRot = eigenHeim ? heimRot : gastRot;
             erfasseEuroSpielerEreignisse(eigeneTore, eigeneRot);
-            euroGegentoreDiesesSpiel = istHinspiel ? tGast : tHeim;
-            if (istHinspiel) erfasseEuroHeimEinnahmen(gegner.rating);
+            euroGegentoreDiesesSpiel = eigenHeim ? tGast : tHeim;
+            if (eigenHeim) erfasseEuroHeimEinnahmen(gegner.rating);
             else erfasseEuroAuswaertsKosten();
-            const gegnerTore = istHinspiel ? tGast : tHeim;
+            const gegnerTore = eigenHeim ? tGast : tHeim;
             if (istHinspiel) {
               neuerEuropapokal = { ...neuerEuropapokal, koHinspiel: { eigeneTore, gegnerTore } };
-              letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `Hinspiel gegen ${gegner.name}: ${profile.team} ${tHeim}:${tGast} ${gegner.name}`, geld: 0, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
+              letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `Hinspiel gegen ${gegner.name}: ${paarungsText}`, geld: 0, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
           euroHistorienEintrag = {
             wettbewerb: `Europapokal (${europapokal.wettbewerb})`, spieltag: null,
-            heim: gegner.heim ? gegner.name : profile.team, gast: gegner.heim ? profile.team : gegner.name,
-            tHeim, tGast, istHeim: !gegner.heim,
+            heim: eigenHeim ? profile.team : gegner.name, gast: eigenHeim ? gegner.name : profile.team,
+            tHeim, tGast, istHeim: eigenHeim,
             torSpieler: letzteEuroEreignisse.torSpieler, gelbeSpieler: letzteEuroEreignisse.gelbeSpieler, rotSpieler: letzteEuroEreignisse.rotSpieler,
             formation: formation.name,
             zuschauer: letzteEuroHeimEinnahmenDetails ? letzteEuroHeimEinnahmenDetails.zuschauer : null,
@@ -19934,11 +21266,11 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
               if (weiter) {
                 const naechstePhase = rundenLabel === "playoff" ? "achtelfinale" : rundenLabel === "achtelfinale" ? "viertelfinale" : rundenLabel === "viertelfinale" ? "halbfinale" : "finale";
                 geldZuwachs = EURO_PREISGELD[europapokal.wettbewerb][naechstePhase] || 0;
-                letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `Rückspiel gegen ${gegner.name}: ${tHeim}:${tGast} (Aggregat ${aggregatText}) — ${rundenNamen[rundenLabel]} überstanden!${elfmeter ? " n.E." : ""}`, geld: geldZuwachs, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
+                letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `Rückspiel gegen ${gegner.name}: ${paarungsText} (Aggregat ${aggregatText}) — ${rundenNamen[rundenLabel]} überstanden!${elfmeter ? " n.E." : ""}`, geld: geldZuwachs, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
           euroHistorienEintrag = {
             wettbewerb: `Europapokal (${europapokal.wettbewerb})`, spieltag: null,
-            heim: gegner.heim ? gegner.name : profile.team, gast: gegner.heim ? profile.team : gegner.name,
-            tHeim, tGast, istHeim: !gegner.heim,
+            heim: eigenHeim ? profile.team : gegner.name, gast: eigenHeim ? gegner.name : profile.team,
+            tHeim, tGast, istHeim: eigenHeim,
             torSpieler: letzteEuroEreignisse.torSpieler, gelbeSpieler: letzteEuroEreignisse.gelbeSpieler, rotSpieler: letzteEuroEreignisse.rotSpieler,
             formation: formation.name,
             zuschauer: letzteEuroHeimEinnahmenDetails ? letzteEuroHeimEinnahmenDetails.zuschauer : null,
@@ -19948,11 +21280,11 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           };
                 neuerEuropapokal = { ...neuerEuropapokal, phase: naechstePhase, koGegner: null, koHinspiel: null, koVerlauf: [...(europapokal.koVerlauf || []), { ...koEintragBasis, ergebnis: "weiter" }] };
               } else {
-                letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `Rückspiel gegen ${gegner.name}: ${tHeim}:${tGast} (Aggregat ${aggregatText}) — ausgeschieden${elfmeter ? " n.E." : ""}`, geld: 0, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
+                letzterEuroBericht = { wettbewerb: europapokal.wettbewerb, text: `Rückspiel gegen ${gegner.name}: ${paarungsText} (Aggregat ${aggregatText}) — ausgeschieden${elfmeter ? " n.E." : ""}`, geld: 0, tore: letzteEuroEreignisse.torSpieler, vorlagen: letzteEuroEreignisse.vorlagenSpieler, gelb: letzteEuroEreignisse.gelbeSpieler, rot: letzteEuroEreignisse.rotSpieler };
           euroHistorienEintrag = {
             wettbewerb: `Europapokal (${europapokal.wettbewerb})`, spieltag: null,
-            heim: gegner.heim ? gegner.name : profile.team, gast: gegner.heim ? profile.team : gegner.name,
-            tHeim, tGast, istHeim: !gegner.heim,
+            heim: eigenHeim ? profile.team : gegner.name, gast: eigenHeim ? gegner.name : profile.team,
+            tHeim, tGast, istHeim: eigenHeim,
             torSpieler: letzteEuroEreignisse.torSpieler, gelbeSpieler: letzteEuroEreignisse.gelbeSpieler, rotSpieler: letzteEuroEreignisse.rotSpieler,
             formation: formation.name,
             zuschauer: letzteEuroHeimEinnahmenDetails ? letzteEuroHeimEinnahmenDetails.zuschauer : null,
@@ -19990,6 +21322,26 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           vereinsheim: neuesVereinsheimEuro,
           europapokal: neuerEuropapokal,
           letzterEuroBericht: letzterEuroBericht ? { ...letzterEuroBericht, einwechslungen: einwechslungenEuro, motm: spielerDesSpieltagesEuro } : letzterEuroBericht,
+          letztesEuroPKEreignis: (() => {
+            const art = (() => {
+              if (europapokal.phase === "ligaphase") {
+                if (neuerEuropapokal.ligaphasenPlatz && !europapokal.ligaphasenPlatz) return neuerEuropapokal.phase === "achtelfinale" ? "ligaphase_top8" : neuerEuropapokal.phase === "playoff" ? "ligaphase_playoff" : "ligaphase_aus";
+                const e = (neuerEuropapokal.ergebnisse || [])[(neuerEuropapokal.ergebnisse || []).length - 1];
+                const g = (europapokal.gegnerListe || [])[europapokal.spieltag];
+                if (e && g) {
+                  const unsere = e.heim ? e.tHeim : e.tGast, ihre = e.heim ? e.tGast : e.tHeim;
+                  if (unsere > ihre && g.rating >= 90) return "grosser_abend";
+                  if (ihre - unsere >= 3) return "debakel";
+                }
+                return null;
+              }
+              const t = letzterEuroBericht?.text || "";
+              if (/überstanden/.test(t)) return "ko_weiter";
+              if (/ausgeschieden/.test(t)) return "ko_aus";
+              return null;
+            })();
+            return art ? { saison: season, art, md: division.matchday } : cs.letztesEuroPKEreignis;
+          })(),
           europapokalFinaleVerlorenDieseSaisonMarker: europapokalFinaleVerlorenNeu,
           spielHistorie: euroHistorienEintrag ? [...(cs.spielHistorie || []), euroHistorienEintrag] : (cs.spielHistorie || []),
           letzteEinnahmen: letzteEuroHeimEinnahmenDetails ? { ...letzteEuroHeimEinnahmenDetails, preisgeld: geldZuwachs, gesamt: letzteEuroHeimEinnahmenDetails.gesamt + geldZuwachs } : letzteEuroHeimEinnahmenDetails,
@@ -20055,13 +21407,14 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     if (pokal && pokal.ausgeloseRunde && blMatchdayReferenz >= (pokal.ausgeloseRunde.spielbarAb ?? 0)) {
       const { paarungen, freilos, rundenLabel } = pokal.ausgeloseRunde;
       const pokalBonus = begrenzeBonus(coachBonus + zufriedenheitsBonus + (campBonus ? campBonus.wert : 0) + formBonus + assistentBonus + standardBonus + trainingsBonus + teamgeistBonus + eingespieltheitBonus) + formationsBonus;
-      const { ergebnisse, sieger } = simulierePokalRunde(divisions, paarungen, freilos, { [profile.team]: pokalBonus });
+      const divisionenPokalSicht = divisionenMitSperreFuer(divisions, "pokal");
+      const { ergebnisse, sieger } = simulierePokalRunde(divisionenPokalSicht, paarungen, freilos, { [profile.team]: pokalBonus }, rundenLabel === "Finale");
       const managerErgebnis = ergebnisse.find(e => e.heim === profile.team || e.gast === profile.team);
       const managerJetztDraussen = pokal.teams.includes(profile.team) && !sieger.includes(profile.team);
       const pokalSieger = sieger.length === 1 ? sieger[0] : null;
 
       // Tore/Vorlagen/Karten für alle Pokalpaarungen anwenden, analog zur Liga
-      let neueDivisionsPokal = { ...divisions };
+      let neueDivisionsPokal = { ...divisionenPokalSicht };
       let managerTorIds = [];
       let managerVorlagenIds = [];
       let managerPokalEreignisse = { torSpieler: [], vorlagenSpieler: [], gelbeSpieler: [], rotSpieler: null };
@@ -20094,7 +21447,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           ...neueDivisionsPokal,
           [divHeim]: {
             ...neueDivisionsPokal[divHeim],
-            squads: { ...neueDivisionsPokal[divHeim].squads, [erg.heim]: wendeEreignisseUndKartenAn(neueDivisionsPokal[divHeim].squads[erg.heim], heimEreignisse) }
+            squads: { ...neueDivisionsPokal[divHeim].squads, [erg.heim]: wendeEreignisseUndKartenAn(neueDivisionsPokal[divHeim].squads[erg.heim], heimEreignisse, false, "pokal") }
           }
         };
         const divGast = findeTeamDivision(neueDivisionsPokal, erg.gast);
@@ -20112,7 +21465,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           ...neueDivisionsPokal,
           [divGast]: {
             ...neueDivisionsPokal[divGast],
-            squads: { ...neueDivisionsPokal[divGast].squads, [erg.gast]: wendeEreignisseUndKartenAn(neueDivisionsPokal[divGast].squads[erg.gast], gastEreignisse) }
+            squads: { ...neueDivisionsPokal[divGast].squads, [erg.gast]: wendeEreignisseUndKartenAn(neueDivisionsPokal[divGast].squads[erg.gast], gastEreignisse, false, "pokal") }
           }
         };
       });
@@ -20139,14 +21492,14 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
         const materialRisikoFaktorPokal = materialVerletzungsRisikoFaktor(trainingsmaterial);
         const { neuesSquad: squadNachVerletzungenPokal, neueVerletzten } = verarbeiteVerletzungen(
           neueDivisionsPokal[managerDivId].squads[profile.team], Array.from(aktiveIds), stab.arzt, 7,
-          trainingszentrumRisikoFaktorPokal * ernaehrungsRisikoFaktorPokal * materialRisikoFaktorPokal * (PHILOSOPHIE_PAKETE[philosophiePaket] || PHILOSOPHIE_PAKETE.ballbesitz).verletzungsFaktor, trainingszentrumHeilungsBonusPokal
+          trainingszentrumRisikoFaktorPokal * ernaehrungsRisikoFaktorPokal * materialRisikoFaktorPokal * (PHILOSOPHIE_PAKETE[philosophiePaket] || PHILOSOPHIE_PAKETE.ballbesitz).verletzungsFaktor * (managerErgebnis?.verlaengerung ? 1.2 : 1), trainingszentrumHeilungsBonusPokal
         );
         neueVerletztenPokal = neueVerletzten;
         neueDivisionsPokal = {
           ...neueDivisionsPokal,
           [managerDivId]: {
             ...neueDivisionsPokal[managerDivId],
-            squads: { ...neueDivisionsPokal[managerDivId].squads, [profile.team]: aktualisiereFrische(squadNachVerletzungenPokal, { startIds: aktiveIds, tage: 3 }) }
+            squads: { ...neueDivisionsPokal[managerDivId].squads, [profile.team]: aktualisiereFrische(squadNachVerletzungenPokal, { startIds: aktiveIds, tage: 3, belastungsFaktor: managerErgebnis?.verlaengerung ? 1.33 : 1 }) }
           }
         };
       }
@@ -20162,7 +21515,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       let nachbestellKostenPokalFanshop = 0;
       let nachbestellKostenPokalImbiss = 0;
       if (managerErgebnis) {
-        const istHeim = managerErgebnis.heim === profile.team;
+        // Das Finale wird in Berlin auf neutralem Platz gespielt: für beide Vereine zählt es wie ein Auswärtsspiel (Reisekosten, keine Heim-Einnahmen)
+        const istHeim = managerErgebnis.heim === profile.team && rundenLabel !== "Finale";
         const platzVorher = sortedTable(division.table).findIndex(t => t.name === profile.team) + 1;
         const eigenesStadion = division.stadien[profile.team];
         const gegnerNamePokal = istHeim ? managerErgebnis.gast : managerErgebnis.heim;
@@ -20172,6 +21526,17 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
         pokalEinnahmen = istHeim
           ? berechneHeimspielEinnahmen(eigenesStadion, platzVorher, division.teams.length, istDerby(managerErgebnis.heim, managerErgebnis.gast), gegnerAttraktivitaetPokal, { tierId: managerDivId, markenwert })
           : berechneAuswaertsspielKosten(managerDivId, eigenesStadion, platzVorher, division.teams.length, istDerby(managerErgebnis.heim, managerErgebnis.gast));
+        // Wie im echten DFB-Pokal werden die Ticketeinnahmen zwischen Heim- und Gastverein aufgeteilt (hier hälftig, Schlüssel geschätzt)
+        if (istHeim) {
+          const teilung = Math.round((pokalEinnahmen.ticketeinnahmen || 0) * 0.5);
+          pokalEinnahmen = { ...pokalEinnahmen, ticketeinnahmen: pokalEinnahmen.ticketeinnahmen - teilung, gesamt: pokalEinnahmen.gesamt - teilung, ticketTeilung: teilung };
+        } else if (rundenLabel !== "Finale" && gegnerDivPokal && divisions[gegnerDivPokal].stadien?.[gegnerNamePokal]) {
+          try {
+            const heimEinn = berechneHeimspielEinnahmen(divisions[gegnerDivPokal].stadien[gegnerNamePokal], 8, divisions[gegnerDivPokal].teams.length, istDerby(managerErgebnis.heim, managerErgebnis.gast), berechneGegnerAttraktivitaet(teamStrength(division.squads[profile.team]), gegnerStaerkePokal), { tierId: gegnerDivPokal, markenwert: 50 });
+            const anteil = Math.round((heimEinn.ticketeinnahmen || 0) * 0.5);
+            pokalEinnahmen = { ...pokalEinnahmen, gesamt: pokalEinnahmen.gesamt + anteil, ticketAnteilGast: anteil };
+          } catch (err) { console.error("Gastanteil Pokal nicht berechenbar:", err); }
+        }
         const fansAnwesend = istHeim ? pokalEinnahmen.zuschauer : pokalEinnahmen.reisendeFans;
         const { neuerFanshop: fsRoh, einnahmen: fanartikelEinnahmen } = verkaufeFanartikel(fanshop, fansAnwesend, istHeim ? 1 : 0.6, 1, managerDivId, trikotBoostFaktor);
         const nbFanPokal = nachbestellen(fsRoh, FANARTIKEL_TYPEN);
@@ -20315,9 +21680,23 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           sfErtragFanartikel += pokalEinnahmen.fanartikeleinnahmen || 0;
           sfErtragImbiss += pokalEinnahmen.imbisseinnahmen || 0;
           if (pokalEinnahmen.typ === "heim") sfErtrag += pokalEinnahmen.ticketeinnahmen + (pokalEinnahmen.fanzoneEinnahmen || 0);
-          else sfReisen += pokalEinnahmen.kosten;
+          else { sfReisen += pokalEinnahmen.kosten; sfErtrag += pokalEinnahmen.ticketAnteilGast || 0; }
         }
-        const budgetRohPokal = cs.budget + (pokalEinnahmen ? pokalEinnahmen.gesamt : 0) - trainergehaltGezahlt - managerlohnGezahlt - spielerloehneGezahltPokal - sicherheitskostenGezahltPokal - schiedsrichterkostenGezahltPokal - stadionMieteGezahltPokal - nachbestellKostenPokal + berechnePassiveWocheneinnahmen(division.stadien[profile.team]);
+        const pokalPreisgeld = managerErgebnis ? pokalPraemieFuerSpiel(rundenLabel, managerErgebnis.gewinner === profile.team) : 0;
+        // Ereignis für die Pressekonferenz (Sensation, Blamage, Zittersieg, Halbfinale, Finale, Prämie)
+        let pokalPKArt = null;
+        if (managerErgebnis) {
+          const gegnerName = managerErgebnis.heim === profile.team ? managerErgebnis.gast : managerErgebnis.heim;
+          const kE = pokalKlasse(managerDivId), kG = pokalKlasse(findeTeamDivision(divisions, gegnerName));
+          if (managerErgebnis.gewinner === profile.team) {
+            if (kE >= 4 && kG >= 1 && kG <= 3) pokalPKArt = "sensation";
+            else if (rundenLabel === "Halbfinale") pokalPKArt = "finale_erreicht";
+            else if (rundenLabel === "Viertelfinale") pokalPKArt = "halbfinale_erreicht";
+            else if (managerErgebnis.verlaengerung || managerErgebnis.elfmeter) pokalPKArt = "zittersieg";
+            else if (rundenLabel === "2. Runde" || rundenLabel === "Achtelfinale") pokalPKArt = "praemie";
+          } else if (kE > 0 && kG > kE && rundenLabel !== "Finale") pokalPKArt = "blamage";
+        }
+        const budgetRohPokal = cs.budget + pokalPreisgeld + (pokalEinnahmen ? pokalEinnahmen.gesamt : 0) - trainergehaltGezahlt - managerlohnGezahlt - spielerloehneGezahltPokal - sicherheitskostenGezahltPokal - schiedsrichterkostenGezahltPokal - stadionMieteGezahltPokal - nachbestellKostenPokal + berechnePassiveWocheneinnahmen(division.stadien[profile.team]);
         const krise = verarbeiteBudgetKrise({
           budgetRoh: budgetRohPokal, managerDivId, squad: neueDivisionsPokal[managerDivId].squads[profile.team],
           warnstufeBisher: cs.bankrottWarnstufe, profile, season, anzahlSaisonsImAmt: cs.anzahlSaisonsImAmt, trophaeenAnzahl: (cs.trophaeen || []).length
@@ -20378,7 +21757,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           letzteVerletzungen: neueVerletztenPokal.length ? neueVerletztenPokal : null,
           letzterPokalBericht: managerErgebnis ? {
             heim: managerErgebnis.heim, gast: managerErgebnis.gast, tHeim: managerErgebnis.tHeim, tGast: managerErgebnis.tGast,
-            elfmeter: managerErgebnis.elfmeter, gewinner: managerErgebnis.gewinner,
+            elfmeter: managerErgebnis.elfmeter, verlaengerung: managerErgebnis.verlaengerung, gewinner: managerErgebnis.gewinner,
             tore: managerPokalEreignisse.torSpieler, vorlagen: managerPokalEreignisse.vorlagenSpieler,
             gelb: managerPokalEreignisse.gelbeSpieler, rot: managerPokalEreignisse.rotSpieler,
             einwechslungen: einwechslungenPokal, motm: spielerDesSpieltagesPokal,
@@ -20387,7 +21766,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           // Season-weiter (NICHT wöchentlich zurückgesetzter) Marker fürs Pressekonferenz-Timing —
           // letzterPokalBericht selbst wird von anderen Spielarten (Liga/Euro/Test) bald wieder auf null
           // gesetzt und würde bis zum Saisonende nicht mehr zuverlässig "Finale verloren" hergeben.
-          pokalFinaleVerlorenDieseSaisonMarker: (managerErgebnis && rundenLabel === "finale" && managerErgebnis.gewinner !== profile.team) ? true : pokalFinaleVerlorenDieseSaisonMarker,
+          letztesPokalPKEreignis: pokalPKArt ? { saison: season, art: pokalPKArt, md: division.matchday } : cs.letztesPokalPKEreignis,
+          pokalFinaleVerlorenDieseSaisonMarker: (managerErgebnis && rundenLabel === "Finale" && managerErgebnis.gewinner !== profile.team) ? true : pokalFinaleVerlorenDieseSaisonMarker,
           spielHistorie: managerErgebnis ? [...(cs.spielHistorie || []), {
             wettbewerb: "Pokal", spieltag: null,
             heim: managerErgebnis.heim, gast: managerErgebnis.gast, tHeim: managerErgebnis.tHeim, tGast: managerErgebnis.tGast,
@@ -20404,7 +21784,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           vereinsHistorien: pokalsiegFuerVereinshistorie
             ? { ...(cs.vereinsHistorien || {}), [pokalSieger]: [...((cs.vereinsHistorien || {})[pokalSieger] || []), pokalsiegFuerVereinshistorie] }
             : cs.vereinsHistorien,
-          saisonFinanzen: { ...sf, ertragTicketing: sfErtrag, ertragFanartikel: sfErtragFanartikel, ertragImbiss: sfErtragImbiss, ertragTransfers: (sf.ertragTransfers || 0) + (krise.ertragZwangsverkauf || 0), aufwandReisen: sfReisen, aufwandGehalt: sf.aufwandGehalt + trainergehaltGezahlt, aufwandManagerlohn: (sf.aufwandManagerlohn || 0) + managerlohnGezahlt, aufwandSpielerloehne: (sf.aufwandSpielerloehne || 0) + spielerloehneGezahltPokal, aufwandSicherheit: (sf.aufwandSicherheit || 0) + sicherheitskostenGezahltPokal, aufwandSchiedsrichter: (sf.aufwandSchiedsrichter || 0) + schiedsrichterkostenGezahltPokal, aufwandStadionmiete: (sf.aufwandStadionmiete || 0) + stadionMieteGezahltPokal, aufwandZinsen: (sf.aufwandZinsen || 0) + (krise.dispoZinsenGezahlt || 0), aufwandFanartikel: (sf.aufwandFanartikel || 0) + nachbestellKostenPokalFanshop, aufwandImbiss: (sf.aufwandImbiss || 0) + nachbestellKostenPokalImbiss },
+          saisonFinanzen: { ...sf, ertragPokal: (sf.ertragPokal || 0) + pokalPreisgeld, ertragTicketing: sfErtrag, ertragFanartikel: sfErtragFanartikel, ertragImbiss: sfErtragImbiss, ertragTransfers: (sf.ertragTransfers || 0) + (krise.ertragZwangsverkauf || 0), aufwandReisen: sfReisen, aufwandGehalt: sf.aufwandGehalt + trainergehaltGezahlt, aufwandManagerlohn: (sf.aufwandManagerlohn || 0) + managerlohnGezahlt, aufwandSpielerloehne: (sf.aufwandSpielerloehne || 0) + spielerloehneGezahltPokal, aufwandSicherheit: (sf.aufwandSicherheit || 0) + sicherheitskostenGezahltPokal, aufwandSchiedsrichter: (sf.aufwandSchiedsrichter || 0) + schiedsrichterkostenGezahltPokal, aufwandStadionmiete: (sf.aufwandStadionmiete || 0) + stadionMieteGezahltPokal, aufwandZinsen: (sf.aufwandZinsen || 0) + (krise.dispoZinsenGezahlt || 0), aufwandFanartikel: (sf.aufwandFanartikel || 0) + nachbestellKostenPokalFanshop, aufwandImbiss: (sf.aufwandImbiss || 0) + nachbestellKostenPokalImbiss },
           fanshop: neuerFanshopPokal,
           imbiss: neuerImbissPokal,
           vereinsheim: neuesVereinsheimPokal,
@@ -20496,7 +21876,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           // Fanclub: Mitgliedsbeiträge fliessen anteilig bei jedem Heimspiel (Fanhaus +10% je Stufe)
           const heimspieleProSaison = Math.max(1, Math.round(division.fixtures.length / 2));
           const fanclubBeitrag = Math.round(fanclub.groesse * (FANCLUB_BEITRAG_PRO_SAISON[managerDivId] || 12) / heimspieleProSaison * (1 + 0.1 * (fanclub.fanhausStufe || 0)));
-          einnahmen = { ...einnahmen, fanclubBeitraege: fanclubBeitrag, gesamt: einnahmen.gesamt + fanclubBeitrag };
+          const mitgliederBeitrag = vereinsMitglieder ? Math.round(vereinsMitglieder.anzahl * vereinsMitglieder.beitrag / heimspieleProSaison) : 0;
+          einnahmen = { ...einnahmen, fanclubBeitraege: fanclubBeitrag + mitgliederBeitrag, gesamt: einnahmen.gesamt + fanclubBeitrag + mitgliederBeitrag };
           fanHeimspielHeute = true;
           // Stadionrekord & Auslastungs-Historie fürs Diagramm
           const istNeuerRekord = einnahmen.zuschauer > (stadion.rekordZuschauer || 0);
@@ -20564,7 +21945,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     let managerBericht = null;
     let neueElfDesTages = null;
     Object.keys(neueDivisions).forEach(id => {
-      const ergebnis = simulateDivisionMatchday(neueDivisions[id], coachBonuses, id === managerDivId ? profile.team : null, id === managerDivId ? standardInfoMap : {}, id === managerDivId ? formation : null);
+      const ergebnis = simulateDivisionMatchday(divisionMitSperreFuer(neueDivisions[id], "liga"), coachBonuses, id === managerDivId ? profile.team : null, id === managerDivId ? standardInfoMap : {}, id === managerDivId ? formation : null);
       neueDivisions[id] = ergebnis.division;
       if (id === managerDivId) {
         managerBericht = ergebnis.managerBericht;
@@ -20580,7 +21961,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
         const gesamtSpieltage = neueDivisions[id].fixtures.length;
         const doppelIndices = berechneDoppelspieltage(gesamtSpieltage);
         if (doppelIndices.has(division.matchday) && neueDivisions[id].matchday < neueDivisions[id].fixtures.length) {
-          const zweiteRunde = simulateDivisionMatchday(neueDivisions[id], coachBonuses, null, {});
+          const zweiteRunde = simulateDivisionMatchday(divisionMitSperreFuer(neueDivisions[id], "liga"), coachBonuses, null, {});
           neueDivisions[id] = zweiteRunde.division;
         }
       }
@@ -20768,6 +22149,33 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           jugendligaAbgestiegen: !!letztesJugendligaErgebnis?.abgestiegen,
           spielerAusU19Befoerdert: !!letzteJugendbeforderung,
           heimkehrerVerpflichtet: !!careerState.letzterSternTransfer?.rueckkehrer,
+          // Lohnforderungen/Verlängerungsangebote (siehe generiereGehaltsforderung); die Ereignisse
+          // (Wechselwunsch nach Ablehnung, Forderung erfüllt) gelten nur ein paar Spieltage lang.
+          investorEinstiegKuerzlich: (() => { const e = careerState.letzteInvestorEreignis; return !!e && e.art === "einstieg" && e.saison === season && (divisions[managerDivId].matchday - e.md) <= 5; })(),
+          investorProtestAktiv: !!(investoren && investoren.protest),
+          mgVersammlungOffen: !!(vereinsMitglieder && vereinsMitglieder.versammlung),
+          pokalPKArt: (letztesPokalPKEreignis && letztesPokalPKEreignis.saison === season && (divisions[managerDivId].matchday - letztesPokalPKEreignis.md) <= 3) ? letztesPokalPKEreignis.art : null,
+          euroPKArt: (letztesEuroPKEreignis && letztesEuroPKEreignis.saison === season && (divisions[managerDivId].matchday - letztesEuroPKEreignis.md) <= 3) ? letztesEuroPKEreignis.art : null,
+          pokalAmateurGegnerAnstehend: (() => {
+            const ar = pokal?.ausgeloseRunde;
+            if (!ar || ar.rundenLabel !== "1. Runde") return false;
+            const pa = (ar.paarungen || []).find(([h, g]) => h === profile.team || g === profile.team);
+            if (!pa) return false;
+            const opp = pa[0] === profile.team ? pa[1] : pa[0];
+            return pokalKlasse(managerDivId) <= 3 && pokalKlasse(findeTeamDivision(divisions, opp)) >= 4;
+          })(),
+          euroGrosserGegnerAnstehend: (() => {
+            if (!europapokal) return false;
+            const g = europapokal.phase === "ligaphase" ? (europapokal.gegnerListe || [])[europapokal.spieltag] : (["playoff", "achtelfinale", "viertelfinale", "halbfinale"].includes(europapokal.phase) ? europapokal.koGegner : null);
+            return !!g && g.rating >= 92;
+          })(),
+          mgBeitragHoch: !!vereinsMitglieder && vereinsMitglieder.beitrag > mgReferenz(managerDivId) * 1.3,
+          mgMeilenstein: !!(vereinsMitglieder && vereinsMitglieder.letzterMeilenstein && vereinsMitglieder.letzterMeilenstein.saison === season - 1 && divisions[managerDivId].matchday <= 6),
+          investorBeteiligt: ((investoren && investoren.beteiligungen) || []).length > 0,
+          lohnForderungOffen: (gehaltsforderungen || []).some(f => f.variante !== "verlaengerung"),
+          lohnVerlaengerungOffen: (gehaltsforderungen || []).some(f => f.variante === "verlaengerung"),
+          lohnStreitWechselwunsch: (() => { const e = careerState.letzteForderungEreignis; return !!e && e.art === "abgelehntWechsel" && e.saison === season && (divisions[managerDivId].matchday - e.md) <= 5; })(),
+          lohnForderungKuerzlichErfuellt: (() => { const e = careerState.letzteForderungEreignis; return !!e && e.art === "angenommen" && e.saison === season && (divisions[managerDivId].matchday - e.md) <= 5; })(),
           // Interna, die "durchgesickert" sind: die eigentlich nur für den Manager sichtbaren
           // Trainerwünsche (Kader/Transfermarkt) sowie die einzelnen Teamgeist-Faktoren (Kader-Tab) —
           // beides normalerweise intern, hier als Presse-Frage zum tatsächlich aktuellen Stand.
@@ -20996,14 +22404,75 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     // ohne Antwort ab und kosten den Spieler dann spürbar Zufriedenheit.
     let neueGehaltsforderungen = gehaltsforderungen || [];
     let abgelaufeneForderungIds = [];
+    let neueStempel = vertragsStempel;
+    let neueSperren = forderungSperren;
     if (spieltHeute) {
       neueGehaltsforderungen = neueGehaltsforderungen.map(f => ({ ...f, restSpieltage: f.restSpieltage - 1 }));
       abgelaufeneForderungIds = neueGehaltsforderungen.filter(f => f.restSpieltage <= 0).map(f => f.spielerId);
       neueGehaltsforderungen = neueGehaltsforderungen.filter(f => f.restSpieltage > 0);
+      // Vertrags-Stempel: seit wann gelten Laufzeit/Lohn unverändert? (erkennt jede Vertragsänderung, egal woher)
+      {
+        const sqS = neueDivisions[managerDivId].squads[profile.team];
+        const erstesMal = Object.keys(vertragsStempel).length === 0;
+        const st = {};
+        sqS.forEach(q => {
+          const alt = vertragsStempel[q.id];
+          st[q.id] = alt && alt.bis === q.vertragBisSaison && alt.gehalt === (q.gehalt || 0) ? alt : { bis: q.vertragBisSaison, gehalt: q.gehalt || 0, saison: erstesMal ? season - 1 : season };
+        });
+        neueStempel = st;
+        // Unbeantwortete (abgelaufene) Forderungen lösen ebenfalls die Sperrzeit aus
+        if (abgelaufeneForderungIds.length) { neueSperren = { ...neueSperren }; abgelaufeneForderungIds.forEach(id => { neueSperren[id] = season; }); }
+      }
       if (neueGehaltsforderungen.length < 2 && Math.random() < 0.12) {
-        const neueForderung = generiereGehaltsforderung(neueDivisions[managerDivId].squads[profile.team], managerDivId, neueGehaltsforderungen.map(f => f.spielerId));
+        const neueForderung = generiereGehaltsforderung(neueDivisions[managerDivId].squads[profile.team], managerDivId, neueGehaltsforderungen.map(f => f.spielerId), { season, stempel: neueStempel, sperren: neueSperren });
         if (neueForderung) neueGehaltsforderungen = [...neueGehaltsforderungen, neueForderung];
       }
+    }
+
+    // Investoren: Angebote altern/verfallen, neue Angebote kommen selten von selbst, laufender Protest
+    // wirkt auf die Fan-Unterstützung (über derbyUnterstuetzungsDelta, das später angewendet wird).
+    let neueInvestoren = investoren;
+    let investorProtestMeldung = null;
+    if (spieltHeute) {
+      const inv = { ...investoren };
+      inv.angebote = (inv.angebote || []).map(a => ({ ...a, restSpieltage: a.restSpieltage - 1 })).filter(a => a.restSpieltage > 0);
+      if (inv.protest && inv.protest.rest > 0) {
+        if (Math.random() < 0.4) {
+          derbyUnterstuetzungsDelta -= inv.protest.staerke;
+          investorProtestMeldung = inv.protest.art === "sponsor"
+            ? `Fans protestieren gegen den Sponsor ${inv.protest.name} — Transparente und Sprechchöre in der Kurve`
+            : `Fans protestieren gegen den Einstieg von ${inv.protest.name} — Banner und Sprechchöre im Stadion`;
+        }
+        inv.protest = inv.protest.rest > 1 ? { ...inv.protest, rest: inv.protest.rest - 1 } : null;
+      }
+      if ((inv.angebote || []).length < 2 && season > (inv.sperreBis ?? -1) && Math.random() < 0.02) {
+        const sqI = neueDivisions[managerDivId].squads[profile.team];
+        const vw = berechneVereinsWert(sqI, managerDivId, division.stadien[profile.team], markenwert);
+        const neuesAngebot = generiereInvestorAngebot({ managerDivId, divisionTeams: division.teams, vereinsWert: vw, markenwert, fanBonus: fanclub.unterstuetzungsBonus, inv, season, maxGesamt: investorGrenzeEff(vereinsMitglieder) });
+        if (neuesAngebot) inv.angebote = [...inv.angebote, neuesAngebot];
+      }
+      neueInvestoren = inv;
+    }
+
+    // Jahreshauptversammlung: einmal pro Saison gegen Jahresende (ab 15. November), wie beim FC Bayern
+    let neueVm = vereinsMitglieder;
+    if (spieltHeute && vereinsMitglieder && !vereinsMitglieder.versammlung && vereinsMitglieder.letzteVersammlungSaison !== season && (Number(String(datum).slice(5, 7)) === 12 || (Number(String(datum).slice(5, 7)) === 11 && Number(String(datum).slice(8, 10)) >= 15))) {
+      neueVm = {
+        ...vereinsMitglieder,
+        versammlung: mgNeueVersammlung({
+          vm: vereinsMitglieder, divId: managerDivId,
+          platz: sortedTable(division.table).findIndex(t => t.name === profile.team) + 1 || 1, anzahlTeams: division.teams.length,
+          trainerZufriedenheit, investoren, season,
+          ticketVerh: ticketPreisVerhaeltnis(division.stadien[profile.team], managerDivId),
+          ausbauMoeglich: stadionAusbauMoeglich(division.stadien[profile.team]),
+          dkRefPreis: saisonkartenPreis(division.stadien[profile.team]?.stehplaetze?.ticketpreis || 0, Math.round(division.fixtures.length / 2)),
+          umstrittenerSponsor: (() => {
+            const l = [["trikotsponsor", "Trikotsponsor", trikotsponsor], ["aermelsponsor", "Ärmelsponsor", aermelsponsor], ["trainingsanzugsponsor", "Trainingsanzug-Sponsor", trainingsanzugsponsor]]
+              .filter(([, , sp]) => sp && sp.umstritten && sp.vertragBisSaison >= season).map(([slot, bezeichnung, sp]) => ({ slot, bezeichnung, firma: sp.firma, grund: sp.grund || "umstritten", betragProJahr: sp.betragProJahr }));
+            return l.sort((a, b) => b.betragProJahr - a.betragProJahr)[0] || null;
+          })()
+        })
+      };
     }
 
     // Kabine: offene Konflikte laufen weiter (Druck auf den Hauptbeteiligten), nach 5 Liga-Spieltagen
@@ -21081,6 +22550,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       const gesamtSp = division.fixtures.length;
       let aktivitaeten = fanclub.aktivitaeten;
       const logPush = (text) => { aktivitaeten = [{ text, datum }, ...aktivitaeten].slice(0, 8); };
+      if (investorProtestMeldung) logPush(investorProtestMeldung);
       if (Math.random() < 0.25 + 0.05 * (fanclub.fanhausStufe || 0)) {
         logPush(FANCLUB_AKTIVITAETEN_POOL[Math.floor(Math.random() * FANCLUB_AKTIVITAETEN_POOL.length)]);
       }
@@ -21214,7 +22684,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       const winterZielDatum = naechsterSonntagAbDatum(`${2001 + season}-01-01`);
       neuesDatum = neuesDatum < winterZielDatum ? winterZielDatum : neuesDatum;
       neueWinterpause = true;
-      neueWinterTestspiele = generiereTestspiele(neueDivisions[managerDivId], profile.team, 2);
+      neueWinterTestspiele = generiereTestspiele(neueDivisions[managerDivId], profile.team, 2, neueDivisions);
     }
 
     // WICHTIG: von neueDivisions lesen (nicht vom alten division), sonst gehen alle vorherigen
@@ -21917,6 +23387,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       spielerberaterAngebote: neueSpielerberaterAngebote,
       beraterVerlaengerungsAngebote: neueBeraterVerlaengerungsAngebote,
       gehaltsforderungen: neueGehaltsforderungen,
+      vertragsStempel: neueStempel,
+      forderungSperren: neueSperren,
+      investoren: neueInvestoren,
+      vereinsMitglieder: neueVm,
       kabinenKonflikte: neueKabinenKonflikte,
       kabinenLog: neuesKabinenLog,
       verkaufsliste: neueVerkaufsliste,
@@ -22475,14 +23949,50 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     // in der Bundesliga spielt. Massgebend ist die soeben beendete BL-Abschlusstabelle + Pokalsieger.
     let neuerEuropapokal = null;
     if (neueManagerDivIdFuerVorschlaege === "BL" && seasonEndInfo.abschlussTabellen?.BL) {
-      const quali = ermittleEuropapokalQualifikation(seasonEndInfo.abschlussTabellen.BL, pokal?.sieger);
+      const titel = europapokal && europapokal.phase === "sieger" && europapokal.finalSieg
+        ? { name: profile.team, quali: europapokal.wettbewerb === "ECL" ? "EL" : "CL", grund: europapokal.wettbewerb === "CL" ? "Titelverteidiger Champions League" : europapokal.wettbewerb === "EL" ? "Sieger der Europa League" : "Sieger der Conference League" }
+        : null;
+      const { quali, grund: qualiGruende } = ermittleEuropapokalQualifikation(seasonEndInfo.abschlussTabellen.BL, pokal?.sieger, titel);
       const eigeneQuali = quali[profile.team];
-      if (eigeneQuali) neuerEuropapokal = initialerEuropapokal(eigeneQuali, seasonEndInfo.season, profile.team, Math.floor(Math.random() * 1000000));
+      if (eigeneQuali) {
+        // Andere deutsche Klubs im selben Wettbewerb gehen mit ihrer echten Kaderstärke ins Feld
+        const deutscheTeams = Object.entries(quali).filter(([n, w]) => w === eigeneQuali && n !== profile.team).map(([n]) => {
+          const dv = findeTeamDivision(seasonEndInfo.divisions, n);
+          const sq = dv ? seasonEndInfo.divisions[dv].squads?.[n] : null;
+          return sq && sq.length ? { name: n, rating: Math.max(40, Math.min(97, Math.round(teamStrength(sq)))) } : null;
+        }).filter(Boolean);
+        neuerEuropapokal = { ...initialerEuropapokal(eigeneQuali, seasonEndInfo.season, profile.team, Math.floor(Math.random() * 1000000), deutscheTeams), qualiGrund: qualiGruende[profile.team] };
+      }
+    }
+
+    // DFL-Supercup: Meister gegen Pokalsieger (ist der Meister auch Pokalsieger, spielt der Vizemeister) — als erstes Vorbereitungsspiel
+    const supercupSpiele = [];
+    const blAbschluss = seasonEndInfo.abschlussTabellen?.BL;
+    if (blAbschluss && blAbschluss.length > 1) {
+      const meisterName = blAbschluss[0].name;
+      const pokalSiegerName = pokal?.sieger || null;
+      let supGegner = null;
+      if (profile.team === meisterName) supGegner = (pokalSiegerName && pokalSiegerName !== meisterName) ? pokalSiegerName : blAbschluss[1].name;
+      else if (profile.team === pokalSiegerName) supGegner = meisterName;
+      if (supGegner && supGegner !== profile.team) {
+        supercupSpiele.push({ id: `super-${seasonEndInfo.season}`, gegner: supGegner, supercup: true, art: "liga", heim: profile.team === meisterName, ergebnis: null, schwachstelle: null, sortBasis: 0 });
+      }
     }
 
     const neueVorschlaege = coachFuerNeueSaison
       ? generiereTrainerVorschlaege(seasonEndInfo.divisions, neueManagerDivIdFuerVorschlaege, profile.team, budget, seasonEndInfo.season, trainingsmaterial, stab, coachFuerNeueSaison, [])
       : null;
+    // Die Vorschläge stammen aus dem Snapshot beim letzten Spieltag — Verkäufe/Leihen/Beförderungen
+    // danach fehlen dort (z.B. wollte der Trainer einen schon verkauften Spieler weiter loswerden).
+    // Deshalb gegen den abgeglichenen, aktuellen Kader prüfen und Vorschläge zu Spielern streichen,
+    // die nicht mehr im Verein sind.
+    if (neueVorschlaege) {
+      const aktuelleKaderIds = new Set();
+      Object.values(kaderAbgleich.divisions).forEach(d => { (d.squads?.[profile.team] || []).forEach(p => aktuelleKaderIds.add(p.id)); });
+      if (aktuelleKaderIds.size > 0 && Array.isArray(neueVorschlaege.verkaufen)) {
+        neueVorschlaege.verkaufen = neueVorschlaege.verkaufen.filter(v => aktuelleKaderIds.has(v.playerId));
+      }
+    }
 
     // Co-Trainerstab: nur Verträge übernehmen, die noch laufen — abgelaufene werden frei (müssen neu
     // verpflichtet werden). Bezahlung läuft jetzt monatlich (wie Trainer/Manager/Spieler), daher hier
@@ -22867,6 +24377,74 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       }
     }
 
+    // Spieler des Jahres Europa / Weltfussballer — Daten stammen aus dem Stand beim letzten Spieltag
+    // (divisions = laufender Stand mit Saisonwerten), Titel werden auf die Spieler geschrieben.
+    // Zufall wird hier gewürfelt (ausserhalb jedes setCareerState-Updaters).
+    let jahresWahl = null;
+    try {
+      jahresWahl = ermittleJahresWahl({ divisions, season: seasonEndInfo.season, europapokal, pokalsieger: pokal?.sieger, managerTeam: profile.team, letztesTurnier: letztesTurnierErgebnis && letztesTurnierErgebnis.erreichteRunde ? letztesTurnierErgebnis : null });
+    } catch (err) { jahresWahl = null; }
+    if (jahresWahl) {
+      divisionenMitLaenderspielCaps = wendeJahresWahlAn(divisionenMitLaenderspielCaps, jahresWahl);
+      squadNachAblauf = squadNachAblauf.map(p => jwEhrungFuerSpieler(p, jahresWahl));
+    }
+
+    // Investoren: Saisonabschluss — Dividende, Partnerzahlungen und Zielprüfung. Wirkt auf Kasse und Trainer-Zufriedenheit.
+    const invAlt = careerState.investoren || investoren;
+    let investorBudgetDelta = 0, investorTrainerDelta = 0;
+    const investorChronikZeilen = [];
+    const invNeu = { ...invAlt, angebote: [] };
+    if ((invAlt.beteiligungen || []).length) {
+      const rb = jahresbericht.bericht.rueckblick;
+      const ergebnisSaison = saisonReingewinn(seasonEndInfo.finanzenSnapshot || saisonFinanzen);
+      const vw = berechneVereinsWert(division.squads[profile.team], managerDivId, division.stadien[profile.team], markenwert);
+      invNeu.beteiligungen = invAlt.beteiligungen.map(b => {
+        const def = INVESTOR_TYPEN[b.typ];
+        const nb = { ...b };
+        if (ergebnisSaison > 0 && def.ausschuettung > 0) {
+          const d = Math.round(ergebnisSaison * b.anteil / 100 * def.ausschuettung / 1000) * 1000;
+          if (d > 0) { investorBudgetDelta -= d; nb.summeDividende = (nb.summeDividende || 0) + d; investorChronikZeilen.push(`Dividende an ${b.name} (${b.anteil} %): ${chronikEuro(d)}.`); }
+        }
+        if (def.sponsoringBonus > 0) {
+          const z = Math.round(vw * b.anteil / 100 * def.sponsoringBonus / 1000) * 1000;
+          if (z > 0) { investorBudgetDelta += z; investorChronikZeilen.push(`Partnerzahlung von ${b.name}: ${chronikEuro(z)} (Sponsoring/Sichtbarkeit).`); }
+        }
+        if (rb && b.einstiegSaison < seasonEndInfo.season) {
+          const z = b.ziel || {};
+          const erreicht = z.art === "ergebnis" ? ergebnisSaison > 0 : z.art === "klassenerhalt" ? !rb.abgestiegen : (rb.platz <= (z.platz || 99) && !rb.abgestiegen);
+          if (erreicht) { nb.zielVerfehlt = 0; investorChronikZeilen.push(`Investor ${b.name}: Erwartung erfüllt (${z.text}).`); }
+          else {
+            nb.zielVerfehlt = (b.zielVerfehlt || 0) + 1;
+            investorTrainerDelta -= b.typ === "staatsfonds" ? 15 : 8;
+            investorChronikZeilen.push(`Investor ${b.name} ist unzufrieden: Erwartung verfehlt (${z.text}).${nb.zielVerfehlt >= 2 ? " Es ist bereits das " + nb.zielVerfehlt + ". Mal in Folge, der Druck auf den Trainer wächst." : ""}`);
+            if (nb.zielVerfehlt >= 2) investorTrainerDelta -= 5;
+          }
+        }
+        return nb;
+      });
+    }
+
+    // Vereinsmitglieder: Wachstum/Schrumpfung, Meilensteine, Stimmung. Unbeantwortete Versammlung verärgert.
+    let vmNeu = careerState.vereinsMitglieder || vereinsMitglieder;
+    const vmChronikZeilen = [];
+    if (vmNeu) {
+      const rb = jahresbericht.bericht.rueckblick;
+      const invProtest = ((careerState.investoren || investoren).beteiligungen || []).reduce((t, b) => t + b.anteil * Math.max(0, INVESTOR_TYPEN[b.typ].protest), 0);
+      const g = Math.max(-0.3, Math.min(0.3, (gesamtZufrFanclub - 50) / 250 + (markenwert - MARKEN_NEUTRAL) / 400 + (vmNeu.stimmung - 60) / 400 - invProtest * 0.003 + (rb?.aufgestiegen ? 0.10 : rb?.abgestiegen ? -0.08 : 0)));
+      const ziel = neueFanclubGroesse * 0.6 * mgPreisFaktor(vmNeu.beitrag, neueManagerDivIdFuerVorschlaege);
+      const anzahlNeu = Math.max(30, Math.round((vmNeu.anzahl * 0.7 + ziel * 0.3) * (1 + g)));
+      const stimmungNeu = Math.max(0, Math.min(100, Math.round(vmNeu.stimmung * 0.6 + gesamtZufrFanclub * 0.4 - (vmNeu.versammlung ? 5 : 0))));
+      const neueMeilensteine = MG_MEILENSTEINE.filter(m => anzahlNeu >= m && !(vmNeu.meilensteine || []).includes(m));
+      neueMeilensteine.forEach(m => vmChronikZeilen.push(`Mitgliederrekord: erstmals ${m.toLocaleString("de-CH")} Vereinsmitglieder.`));
+      vmChronikZeilen.push(`Mitglieder: ${anzahlNeu.toLocaleString("de-CH")} (${anzahlNeu >= vmNeu.anzahl ? "+" : ""}${(anzahlNeu - vmNeu.anzahl).toLocaleString("de-CH")}), Beitrag ${vmNeu.beitrag} €.`);
+      vmNeu = {
+        ...vmNeu, anzahl: anzahlNeu, stimmung: stimmungNeu, versammlung: null, letzteVersammlungSaison: vmNeu.versammlung ? seasonEndInfo.season : vmNeu.letzteVersammlungSaison,
+        meilensteine: [...(vmNeu.meilensteine || []), ...neueMeilensteine],
+        letzterMeilenstein: neueMeilensteine.length ? { saison: seasonEndInfo.season, wert: neueMeilensteine[neueMeilensteine.length - 1] } : vmNeu.letzterMeilenstein,
+        historie: [...(vmNeu.historie || []), { saison: seasonEndInfo.season, anzahl: anzahlNeu, beitrag: vmNeu.beitrag }].slice(-30)
+      };
+    }
+
     setCareerState({
       divisions: {
         ...divisionenMitLaenderspielCaps,
@@ -22887,6 +24465,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       letzteAusbildungsentschaedigung: ausbildungsentschaedigungen.length ? { zahlungen: ausbildungsentschaedigungen, gesamt: ausbildungsentschaedigungGesamt } : null,
       letzteKlauselEreignisse: klauselEreignisse ? { ...klauselEreignisse, ausstiegsSpieler: undefined } : null,
       absolventenRegister: careerState.absolventenRegister || [],
+      jahresWahlen: jahresWahl ? [...(careerState.jahresWahlen || []), jahresWahl].slice(-60) : (careerState.jahresWahlen || []),
+      letzteJahresWahl: jahresWahl,
       ehemaligeEigengewaechse: ehemaligeNeu,
       verkaufsRechte: verkaufsRechteNeu,
       vermieterAusbauAngekuendigt: vermieterErgebnisNachAufstieg?.ankuendigung || null,
@@ -22951,6 +24531,16 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           const rekord = zh.reduce((m, h) => (h.zuschauer || 0) > (m.zuschauer || 0) ? h : m, zh[0]);
           neu.push({ saison: sn, datum, typ: "stadion", text: `Zuschauer: Schnitt ${schnitt.toLocaleString("de-CH")} bei ${zh.length} Heimspielen${auslastung !== null ? `, Auslastung ${auslastung} %` : ""}. Saisonrekord ${(rekord.zuschauer || 0).toLocaleString("de-CH")}${rekord.gegner ? ` gegen ${rekord.gegner}` : ""}.` });
         }
+        investorChronikZeilen.forEach(t => neu.push({ saison: sn, datum, typ: "investition", text: t }));
+        vmChronikZeilen.forEach(t => neu.push({ saison: sn, datum, typ: "stadion", text: t }));
+        if (jahresWahl) {
+          ["europa", "welt"].forEach(art => (jahresWahl[art]?.top || []).forEach((x, i) => {
+            if (x.verein !== profile.team) return;
+            neu.push({ saison: sn, datum, typ: "rekord", text: i === 0
+              ? `${JW_TITEL[art]}: ${x.name} (${x.posName || x.pos}, ${x.rating}) gewinnt die Wahl${x.gruende.length ? ` — ${x.gruende.join(", ")}` : ""}.`
+              : `${JW_TITEL[art]}: ${x.name} belegt Platz ${i + 1} der Wahl.` });
+          }));
+        }
         (ehemaligeEigengewaechse || []).forEach(e => {
           const sp = divisionenMitLaenderspielCaps[e.verkauftDivId]?.squads?.[e.verkauftAn]?.find(q => q.id === e.spielerId);
           if (!sp) return;
@@ -22980,7 +24570,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       laenderspielFensterErledigt: [],
       season: seasonEndInfo.season,
       coach: coachFuerNeueSaison,
-      budget: budget + dfbPraemie + sponsorZahlung + aermelZahlung + trainingsanzugZahlung + werbebannerZahlung + ausbildungsentschaedigungGesamt + klauselAusstiegsErloes + verkaufsRechteZahlungGesamt - klauselPraemieNichtabstieg + namensSponsorZahlung + akademieNamensSponsorZahlung + (seasonEndInfo.vereinsversammlung?.provisionGesamt || 0) + u19FreistellungsAbloeseGesamt,
+      budget: budget + dfbPraemie + sponsorZahlung + aermelZahlung + trainingsanzugZahlung + werbebannerZahlung + ausbildungsentschaedigungGesamt + klauselAusstiegsErloes + verkaufsRechteZahlungGesamt + investorBudgetDelta - klauselPraemieNichtabstieg + namensSponsorZahlung + akademieNamensSponsorZahlung + (seasonEndInfo.vereinsversammlung?.provisionGesamt || 0) + u19FreistellungsAbloeseGesamt,
       datum: neuesDatum,
       winterpauseGenommen: false,
       trainingslager: { vorrunde: false, rueckrunde: false },
@@ -23007,7 +24597,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           stimmung: fanclub.stimmungAnzahl ? Math.round(fanclub.stimmungSumme / fanclub.stimmungAnzahl) : Math.round(gesamtZufrFanclub),
           fanhausStufe: fanclub.fanhausStufe || 0, highlights: (fanclub.aktivitaeten || []).slice(0, 3).map(a => a.text) },
         anliegen: null, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, Math.round((fanclub.unterstuetzungsBonus || 0) * 0.4) + dfbFanDelta + u19EchoFan)) },
-      testspiele: { vorsaison: generiereTestspiele(seasonEndInfo.divisions[neueManagerDivIdFuerVorschlaege], profile.team, 2), winter: null },
+      testspiele: { vorsaison: [...supercupSpiele, ...generiereTestspiele(seasonEndInfo.divisions[neueManagerDivIdFuerVorschlaege], profile.team, 2, seasonEndInfo.divisions)], winter: null },
       letzteEntwicklung: null,
       letzterSpielbericht: null,
       letztesTrainergehalt: null,
@@ -23020,8 +24610,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       // Ablehnungsschutz gilt nur für die laufende Saison — neue Saison, neue Chance für den Trainer,
       // frühere Ablehnungen erneut anzusprechen.
       abgelehnteVerkaufsvorschlaege: [],
-      trainerZufriedenheit: coachFuerNeueSaison ? neueZufriedenheit : 70,
-      pokal: initialerPokal(seasonEndInfo.divisions),
+      trainerZufriedenheit: coachFuerNeueSaison ? Math.max(0, Math.min(100, neueZufriedenheit + investorTrainerDelta)) : 70,
+      investoren: invNeu,
+      vereinsMitglieder: vmNeu,
+      pokal: initialerPokal(divisionenMitLaenderspielCaps, profile.team),
       saisonHistorie,
       trikotsponsor: neuerTrikotsponsor,
       aermelsponsor: neuerAermelsponsor,
@@ -23180,6 +24772,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       spielerberaterAngebote: [],
       beraterVerlaengerungsAngebote: [],
       gehaltsforderungen: [],
+      vertragsStempel: careerState.vertragsStempel || {},
+      forderungSperren: careerState.forderungSperren || {},
       kabinenKonflikte: [],
       kabinenLog: kabinenLog,
       // Der Managervertrag wird jetzt sichtbar im Saisonabschluss-Screen verlängert (siehe
@@ -23372,10 +24966,11 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     setCareerState(cs => ({
       ...cs,
       budget: cs.budget + kandidat.betragProJahr,
-      trikotsponsor: { firma: kandidat.firma, betragProJahr: kandidat.betragProJahr, vertragBisSaison: cs.season + kandidat.laufzeit - 1 },
+      trikotsponsor: { firma: kandidat.firma, betragProJahr: kandidat.betragProJahr, vertragBisSaison: cs.season + kandidat.laufzeit - 1, ...(kandidat.umstritten ? { umstritten: true, grund: kandidat.grund } : {}) },
       trikotsponsorKandidaten: null,
       saisonFinanzen: { ...(cs.saisonFinanzen || leereSaisonFinanzen()), ertragSponsoring: (cs.saisonFinanzen?.ertragSponsoring || 0) + kandidat.betragProJahr },
-      sponsorenAbschluesseDieseSaison: (cs.sponsorenAbschluesseDieseSaison || 0) + 1
+      sponsorenAbschluesseDieseSaison: (cs.sponsorenAbschluesseDieseSaison || 0) + 1,
+      ...sponsorProtestAnwenden(cs, kandidat, 3, "Trikotsponsor")
     }));
   };
 
@@ -23392,10 +24987,11 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     setCareerState(cs => ({
       ...cs,
       budget: cs.budget + kandidat.betragProJahr,
-      aermelsponsor: { firma: kandidat.firma, betragProJahr: kandidat.betragProJahr, vertragBisSaison: cs.season + kandidat.laufzeit - 1 },
+      aermelsponsor: { firma: kandidat.firma, betragProJahr: kandidat.betragProJahr, vertragBisSaison: cs.season + kandidat.laufzeit - 1, ...(kandidat.umstritten ? { umstritten: true, grund: kandidat.grund } : {}) },
       aermelsponsorKandidaten: null,
       saisonFinanzen: { ...(cs.saisonFinanzen || leereSaisonFinanzen()), ertragSponsoring: (cs.saisonFinanzen?.ertragSponsoring || 0) + kandidat.betragProJahr },
-      sponsorenAbschluesseDieseSaison: (cs.sponsorenAbschluesseDieseSaison || 0) + 1
+      sponsorenAbschluesseDieseSaison: (cs.sponsorenAbschluesseDieseSaison || 0) + 1,
+      ...sponsorProtestAnwenden(cs, kandidat, 2, "Ärmelsponsor")
     }));
   };
   const onTrainingsanzugAngeboteEinholen = () => {
@@ -23408,17 +25004,40 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     setCareerState(cs => ({
       ...cs,
       budget: cs.budget + kandidat.betragProJahr,
-      trainingsanzugsponsor: { firma: kandidat.firma, betragProJahr: kandidat.betragProJahr, vertragBisSaison: cs.season + kandidat.laufzeit - 1 },
+      trainingsanzugsponsor: { firma: kandidat.firma, betragProJahr: kandidat.betragProJahr, vertragBisSaison: cs.season + kandidat.laufzeit - 1, ...(kandidat.umstritten ? { umstritten: true, grund: kandidat.grund } : {}) },
       trainingsanzugsponsorKandidaten: null,
       saisonFinanzen: { ...(cs.saisonFinanzen || leereSaisonFinanzen()), ertragSponsoring: (cs.saisonFinanzen?.ertragSponsoring || 0) + kandidat.betragProJahr },
-      sponsorenAbschluesseDieseSaison: (cs.sponsorenAbschluesseDieseSaison || 0) + 1
+      sponsorenAbschluesseDieseSaison: (cs.sponsorenAbschluesseDieseSaison || 0) + 1,
+      ...sponsorProtestAnwenden(cs, kandidat, 1, "Trainingsanzugsponsor")
     }));
   };
 
+  const onSponsorKuendigen = (slot) => {
+    setCareerState(cs => {
+      const sp = cs[slot];
+      if (!sp || !sp.umstritten || cs.budget < sp.betragProJahr) return cs;
+      const vm = cs.vereinsMitglieder;
+      const inv = cs.investoren;
+      return {
+        ...cs, [slot]: null, budget: cs.budget - sp.betragProJahr,
+        fanclub: { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) + 3)) },
+        vereinsMitglieder: vm ? { ...vm, stimmung: Math.min(100, vm.stimmung + 4), beschluesse: [...(vm.beschluesse || []), { id: `kuend-${slot}-${cs.season}`, saison: cs.season, text: `Vorstand trennt sich vom umstrittenen Sponsor ${sp.firma} (Vertragsstrafe ${sp.betragProJahr.toLocaleString("de-CH")} €).` }].slice(-12) } : vm,
+        investoren: inv && inv.protest?.art === "sponsor" && inv.protest.name === sp.firma ? { ...inv, protest: null } : inv
+      };
+    });
+  };
+  const namensHinweis = !vereinsMitglieder ? null
+    : mgNamensrechteGesperrt(vereinsMitglieder, season) ? { gesperrt: true, text: "Die Mitglieder haben den Verkauf der Namensrechte abgelehnt. Annehmen ist bis zur nächsten Versammlung nicht möglich." }
+    : mgNamensrechteErlaubt(vereinsMitglieder) ? null
+    : { gesperrt: false, text: "Ohne Beschluss der Mitglieder protestieren die Fans gegen den Verkauf (Stimmung und Fan-Stimmung sinken). Per eigenem Antrag in der Jahreshauptversammlung kannst du den Verkauf freigeben lassen." };
   const onNamensSponsorAnnehmen = () => {
     setCareerState(cs => {
       const stadion = cs.divisions[managerDivId].stadien[profile.team];
       if (!stadion.namensSponsorAngebot) return cs;
+      const vmN = cs.vereinsMitglieder;
+      if (mgNamensrechteGesperrt(vmN, cs.season)) return cs;
+      // Ohne Beschluss der Mitglieder: Verkauf möglich, aber die Fans protestieren
+      const ohneBeschluss = !!vmN && !mgNamensrechteErlaubt(vmN);
       const neuerStadion = {
         ...stadion,
         namensSponsor: { firma: stadion.namensSponsorAngebot.firma, betragProJahr: stadion.namensSponsorAngebot.betragProJahr, vertragBisSaison: cs.season + 7 },
@@ -23426,7 +25045,9 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       };
       return {
         ...cs,
-        divisions: { ...cs.divisions, [managerDivId]: { ...cs.divisions[managerDivId], stadien: { ...cs.divisions[managerDivId].stadien, [profile.team]: neuerStadion } } }
+        divisions: { ...cs.divisions, [managerDivId]: { ...cs.divisions[managerDivId], stadien: { ...cs.divisions[managerDivId].stadien, [profile.team]: neuerStadion } } },
+        fanclub: ohneBeschluss ? { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) - 3)) } : cs.fanclub,
+        vereinsMitglieder: ohneBeschluss ? { ...vmN, stimmung: Math.max(0, vmN.stimmung - 8), beschluesse: [...(vmN.beschluesse || []), { id: `namen-${cs.season}`, saison: cs.season, text: `Stadion-Namensrechte an ${stadion.namensSponsorAngebot.firma} ohne Beschluss der Mitglieder verkauft: Proteste in der Kurve.` }].slice(-12) } : cs.vereinsMitglieder
       };
     });
   };
@@ -23870,7 +25491,11 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
       const bisherige = stadion.saisonkarten?.[kategorie] || 0;
       const zusaetzliche = anzahlBegrenzt - bisherige;
       if (zusaetzliche <= 0) return cs;
-      const kosten = zusaetzliche * preis;
+      // Mitglieder-Rabatt: ca. jedes vierte Mitglied kauft eine Dauerkarte, diese Karten sind rabattiert
+      const dkR = cs.vereinsMitglieder?.dauerkartenRabatt ?? 0;
+      const mKaeufer = cs.vereinsMitglieder ? Math.floor(cs.vereinsMitglieder.anzahl * 0.25) : 0;
+      const rabattiertNeu = dkR > 0 ? Math.max(0, Math.min(anzahlBegrenzt, mKaeufer) - Math.min(bisherige, mKaeufer)) : 0;
+      const kosten = Math.round(zusaetzliche * preis - rabattiertNeu * preis * dkR);
       return {
         ...cs,
         budget: cs.budget + kosten,
@@ -23928,6 +25553,15 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
   };
   const onNationalformationSetzen = (formationId) => {
     setCareerState(cs => ({ ...cs, bundestrainerAmt: { ...cs.bundestrainerAmt, formation: formationId } }));
+  };
+
+  // Rückkaufoption verfallen lassen: der Manager will den Spieler nicht zurück.
+  const onRueckkaufVerzichten = (recht) => {
+    setCareerState(cs => ({ ...cs, verkaufsRechte: (cs.verkaufsRechte || []).filter(x => x.id !== recht.id) }));
+  };
+  // Ehemaliges Eigengewächs von der Rückhol-Liste nehmen.
+  const onEigengewaechsVerzichten = (e) => {
+    setCareerState(cs => ({ ...cs, ehemaligeEigengewaechse: (cs.ehemaligeEigengewaechse || []).filter(x => x.spielerId !== e.spielerId) }));
   };
 
   const onRueckkaufOption = (recht) => {
@@ -24069,21 +25703,242 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     setCareerState(cs => ({ ...cs, ...bestimmeStandardSchuetzen(cs.divisions[managerDivId].squads[profile.team]), schuetzenManuell: false }));
   };
 
+  const forderungEntfernen = (cs, forderung) => (cs.gehaltsforderungen || []).filter(f => f.id !== forderung.id);
+  const mitSperre = (cs, spielerId) => ({ ...(cs.forderungSperren || {}), [spielerId]: cs.season });
   const onGehaltsforderungAnnehmen = (forderung) => {
     setCareerState(cs => {
       const squad = cs.divisions[managerDivId].squads[profile.team];
-      if (!squad.some(p => p.id === forderung.spielerId)) return { ...cs, gehaltsforderungen: (cs.gehaltsforderungen || []).filter(f => f.id !== forderung.id) };
+      if (!squad.some(p => p.id === forderung.spielerId)) return { ...cs, gehaltsforderungen: forderungEntfernen(cs, forderung) };
       const div = { ...cs.divisions[managerDivId], squads: { ...cs.divisions[managerDivId].squads } };
-      div.squads[profile.team] = squad.map(p => p.id === forderung.spielerId ? { ...p, gehalt: Math.max(p.gehalt || 0, forderung.gehalt), zufriedenheit: Math.min(100, (p.zufriedenheit ?? 70) + 10) } : p);
-      return { ...cs, divisions: { ...cs.divisions, [managerDivId]: div }, gehaltsforderungen: (cs.gehaltsforderungen || []).filter(f => f.id !== forderung.id) };
+      div.squads[profile.team] = squad.map(p => p.id === forderung.spielerId ? {
+        ...p,
+        gehalt: Math.max(p.gehalt || 0, forderung.gehalt),
+        vertragBisSaison: forderung.variante === "verlaengerung" ? Math.max(p.vertragBisSaison ?? cs.season, cs.season) + (forderung.verlaengerungJahre || 1) : p.vertragBisSaison,
+        zufriedenheit: Math.min(100, (p.zufriedenheit ?? 70) + 10)
+      } : p);
+      return { ...cs, divisions: { ...cs.divisions, [managerDivId]: div }, gehaltsforderungen: forderungEntfernen(cs, forderung), forderungSperren: mitSperre(cs, forderung.spielerId), letzteForderungEreignis: { art: "angenommen", saison: cs.season, md: cs.divisions[managerDivId].matchday } };
+    });
+  };
+  // Gegenangebot: Lohn ja, Verlängerung nein. Der Spieler nimmt es nicht immer an (Zufall ausserhalb des Updaters).
+  const onGehaltsforderungGegenangebot = (forderung) => {
+    const sp = (divisions[managerDivId]?.squads?.[profile.team] || []).find(p => p.id === forderung.spielerId);
+    const luecke = Math.max(0, Math.min(0.5, ((forderung.marktLohn || forderung.gehalt) - (forderung.altesGehalt || 0)) / Math.max(1, forderung.marktLohn || forderung.gehalt)));
+    const chance = Math.max(0.1, Math.min(0.9, 0.35 + ((sp?.zufriedenheit ?? 70) - 50) / 120 + luecke * 0.6));
+    const angenommen = Math.random() < chance;
+    setCareerState(cs => {
+      const squad = cs.divisions[managerDivId].squads[profile.team];
+      if (!squad.some(p => p.id === forderung.spielerId)) return { ...cs, gehaltsforderungen: forderungEntfernen(cs, forderung) };
+      const div = { ...cs.divisions[managerDivId], squads: { ...cs.divisions[managerDivId].squads } };
+      if (angenommen) {
+        div.squads[profile.team] = squad.map(p => p.id === forderung.spielerId ? { ...p, gehalt: Math.max(p.gehalt || 0, forderung.gehaltOhneVerlaengerung || forderung.gehalt), zufriedenheit: Math.min(100, (p.zufriedenheit ?? 70) + 5) } : p);
+        return { ...cs, divisions: { ...cs.divisions, [managerDivId]: div }, gehaltsforderungen: forderungEntfernen(cs, forderung), forderungSperren: mitSperre(cs, forderung.spielerId), letzteForderungEreignis: { art: "angenommen", saison: cs.season, md: cs.divisions[managerDivId].matchday } };
+      }
+      div.squads[profile.team] = squad.map(p => p.id === forderung.spielerId ? { ...p, zufriedenheit: Math.max(0, (p.zufriedenheit ?? 70) - 4) } : p);
+      return { ...cs, divisions: { ...cs.divisions, [managerDivId]: div }, gehaltsforderungen: (cs.gehaltsforderungen || []).map(f => f.id === forderung.id ? { ...f, gegenangebotAbgelehnt: true } : f) };
     });
   };
   const onGehaltsforderungAblehnen = (forderung) => {
+    // Bei nur noch ca. einem Jahr Vertrag kann ein abgelehnter Spieler den Wechsel suchen
+    const sp = (divisions[managerDivId]?.squads?.[profile.team] || []).find(p => p.id === forderung.spielerId);
+    const wechselwunsch = !!sp && (forderung.restJahre ?? 9) <= 1 && Math.random() < 0.3;
+    const angebot = wechselwunsch ? generiereAngebotFuerGelisteten(divisions, managerDivId, profile.team, sp, (eingehendeAngebote || []).filter(a => a.spielerId === sp.id).map(a => a.team)) : null;
     setCareerState(cs => {
       const squad = cs.divisions[managerDivId].squads[profile.team];
       const div = { ...cs.divisions[managerDivId], squads: { ...cs.divisions[managerDivId].squads } };
-      div.squads[profile.team] = squad.map(p => p.id === forderung.spielerId ? { ...p, zufriedenheit: Math.max(0, (p.zufriedenheit ?? 70) - 10) } : p);
-      return { ...cs, divisions: { ...cs.divisions, [managerDivId]: div }, gehaltsforderungen: (cs.gehaltsforderungen || []).filter(f => f.id !== forderung.id) };
+      div.squads[profile.team] = squad.map(p => p.id === forderung.spielerId ? { ...p, zufriedenheit: Math.max(0, (p.zufriedenheit ?? 70) - (angebot ? 15 : 10)) } : p);
+      return {
+        ...cs, divisions: { ...cs.divisions, [managerDivId]: div }, gehaltsforderungen: forderungEntfernen(cs, forderung), forderungSperren: mitSperre(cs, forderung.spielerId),
+        eingehendeAngebote: angebot && (cs.eingehendeAngebote || []).length < 6 ? [...(cs.eingehendeAngebote || []), { ...angebot, gelistet: false }] : cs.eingehendeAngebote,
+        letzteForderungEreignis: angebot ? { art: "abgelehntWechsel", saison: cs.season, md: cs.divisions[managerDivId].matchday } : cs.letzteForderungEreignis
+      };
+    });
+  };
+
+  // ===== Vereinsmitglieder =====
+  const onMitgliederStarten = (beitrag) => {
+    if (vereinsMitglieder) return;
+    setCareerState(cs => {
+      if (cs.vereinsMitglieder) return cs;
+      return { ...cs, vereinsMitglieder: { anzahl: mgStartAnzahl(cs.fanclub.groesse, beitrag, managerDivId), beitrag, stimmung: 60, seitSaison: cs.season, meilensteine: [], letzterMeilenstein: null, versammlung: null, letzteVersammlungSaison: -1, historie: [], beschluesse: [], beitragGeaendertSaison: cs.season } };
+    });
+  };
+  const onMitgliederBeitrag = (neu) => {
+    setCareerState(cs => {
+      const vm = cs.vereinsMitglieder;
+      if (!vm || vm.beitragGeaendertSaison === cs.season) return cs;
+      const [lo, hi] = mgBereich(managerDivId);
+      const b = Math.max(lo, Math.min(hi, neu));
+      if (b === vm.beitrag) return cs;
+      const d = Math.max(-15, Math.min(15, -((b - vm.beitrag) / mgReferenz(managerDivId)) * 25));
+      return { ...cs, vereinsMitglieder: { ...vm, beitrag: b, beitragGeaendertSaison: cs.season, stimmung: Math.max(0, Math.min(100, Math.round(vm.stimmung + d))), beschluesse: [...(vm.beschluesse || []), { id: `beitrag-${cs.season}`, saison: cs.season, text: `Jahresbeitrag von ${vm.beitrag} € auf ${b} € ${b > vm.beitrag ? "erhöht" : "gesenkt"}.` }].slice(-12) } };
+    });
+  };
+  // Eigener Antrag des Vorstands: Beitragserhöhung — die Mitglieder stimmen ab (Zufall ausserhalb des Updaters)
+  const onMitgliederEigenerAntrag = (neuerBeitrag) => {
+    const vm0 = vereinsMitglieder;
+    if (!vm0 || !vm0.versammlung || vm0.versammlung.eigenerAntrag) return;
+    const q = Math.max(0.02, Math.min(0.98, mgErhoehungZustimmung(vm0, neuerBeitrag, managerDivId) + (Math.random() - 0.5) * 0.1));
+    const quote = Math.round(q * 100), ok = q >= 0.5;
+    setCareerState(cs => {
+      const vm = cs.vereinsMitglieder;
+      if (!vm || !vm.versammlung || vm.versammlung.eigenerAntrag) return cs;
+      const delta = (neuerBeitrag - vm.beitrag) / mgReferenz(managerDivId);
+      const stimmung = Math.max(0, Math.min(100, Math.round(vm.stimmung + (ok ? -delta * 15 : -4))));
+      const text = ok
+        ? `Jahreshauptversammlung: Die Mitglieder stimmen der Beitragserhöhung von ${vm.beitrag} € auf ${neuerBeitrag} € zu (${quote} %).`
+        : `Jahreshauptversammlung: Die Mitglieder lehnen die Beitragserhöhung auf ${neuerBeitrag} € ab (${quote} % Zustimmung).`;
+      return { ...cs, vereinsMitglieder: { ...vm, beitrag: ok ? neuerBeitrag : vm.beitrag, beitragGeaendertSaison: ok ? cs.season : vm.beitragGeaendertSaison, stimmung, versammlung: { ...vm.versammlung, eigenerAntrag: true }, beschluesse: [...(vm.beschluesse || []), { id: `eigen-${cs.season}`, saison: cs.season, text }].slice(-12) } };
+    });
+  };
+  // Weitere eigene Anträge des Vorstands: "ticket" (wert = Erhöhung, z.B. 0.05) und "grenze" (wert = neue Obergrenze in %)
+  const onMitgliederEigenerAntragArt = (art, wert) => {
+    const vm0 = vereinsMitglieder;
+    if (!vm0 || !vm0.versammlung || (vm0.versammlung.eigeneErledigt || []).includes(art)) return;
+    const stadion0 = division.stadien[profile.team];
+    const prog = art === "ticket" ? mgTicketZustimmung(vm0, wert, ticketPreisVerhaeltnis(stadion0, managerDivId))
+      : art === "namensrechte" ? mgNamensrechteZustimmung(vm0)
+      : art === "dkstreichen" ? Math.max(0.05, Math.min(0.9, 0.38 + ((vm0.stimmung ?? 60) - 50) / 150))
+      : art === "ausbau" ? mgAusbauZustimmung(vm0, letzteAuslastung(stadion0, 3))
+      : mgGrenzeZustimmung(vm0, wert);
+    const q = Math.max(0.02, Math.min(0.98, prog + (Math.random() - 0.5) * 0.1));
+    const quote = Math.round(q * 100), ok = q >= 0.5;
+    setCareerState(cs => {
+      const vm = cs.vereinsMitglieder;
+      if (!vm || !vm.versammlung || (vm.versammlung.eigeneErledigt || []).includes(art)) return cs;
+      let divsNeu = cs.divisions, stimmung = vm.stimmung, investorGrenze = vm.investorGrenze, fan = 0, text, namensrechte = vm.namensrechte, budgetNeu = cs.budget, dkRabatt = vm.dauerkartenRabatt;
+      if (art === "ticket") {
+        if (ok) {
+          const d0 = cs.divisions[managerDivId], st0 = d0.stadien[profile.team], gen = {};
+          STADION_KATEGORIEN.forEach(k => { gen[k] = { ...st0[k], ticketpreis: Math.round(st0[k].ticketpreis * (1 + wert)) }; });
+          divsNeu = { ...cs.divisions, [managerDivId]: { ...d0, stadien: { ...d0.stadien, [profile.team]: { ...st0, ...gen } } } };
+          stimmung -= Math.round(wert * 40); fan -= 1;
+          text = `Jahreshauptversammlung: Die Mitglieder stimmen einer Erhöhung der Ticketpreise um ${Math.round(wert * 100)} % zu (${quote} %).`;
+        } else { stimmung -= 4; text = `Jahreshauptversammlung: Die Mitglieder lehnen höhere Ticketpreise (+${Math.round(wert * 100)} %) ab (${quote} % Zustimmung).`; }
+      } else if (art === "dkstreichen") {
+        if (ok) { dkRabatt = 0; stimmung -= 3; text = `Jahreshauptversammlung: Die Mitglieder streichen den Dauerkarten-Rabatt (${quote} %).`; }
+        else { stimmung -= 4; text = `Jahreshauptversammlung: Die Mitglieder lehnen die Streichung des Dauerkarten-Rabatts ab (${quote} % Zustimmung), der Rabatt bleibt.`; }
+      } else if (art === "namensrechte") {
+        if (ok) { namensrechte = { status: "erlaubt", saison: cs.season }; stimmung -= 2; text = `Jahreshauptversammlung: Die Mitglieder geben den Verkauf der Stadion-Namensrechte frei (${quote} %).`; }
+        else { namensrechte = { status: "gesperrt", bisSaison: cs.season + 1 }; stimmung -= 4; text = `Jahreshauptversammlung: Die Mitglieder lehnen den Verkauf der Stadion-Namensrechte ab (${quote} % Zustimmung), das Thema ruht bis zur nächsten Versammlung.`; }
+      } else if (art === "ausbau") {
+        const zuschuss = mgAusbauZuschuss(vm, managerDivId, 0.10);
+        if (ok) { budgetNeu += zuschuss; stimmung += 2; fan += 1; text = `Jahreshauptversammlung: Die Mitglieder unterstützen den Stadionausbau mit Stadionbausteinen über ${zuschuss.toLocaleString("de-CH")} € (${quote} %).`; }
+        else { stimmung -= 3; text = `Jahreshauptversammlung: Die Mitglieder lehnen den Ausbau-Antrag des Vorstands ab (${quote} % Zustimmung).`; }
+      } else {
+        if (ok) { investorGrenze = wert; stimmung -= 3; text = `Jahreshauptversammlung: Die Mitglieder heben die Obergrenze für Investoren auf ${wert} % an (${quote} %).`; }
+        else { stimmung -= 4; text = `Jahreshauptversammlung: Die Mitglieder lehnen eine höhere Investoren-Obergrenze (${wert} %) ab (${quote} % Zustimmung).`; }
+      }
+      return {
+        ...cs, divisions: divsNeu, budget: budgetNeu,
+        fanclub: fan ? { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) + fan)) } : cs.fanclub,
+        vereinsMitglieder: { ...vm, investorGrenze, namensrechte, dauerkartenRabatt: dkRabatt, stimmung: Math.max(0, Math.min(100, Math.round(stimmung))), versammlung: { ...vm.versammlung, eigeneErledigt: [...(vm.versammlung.eigeneErledigt || []), art] }, beschluesse: [...(vm.beschluesse || []), { id: `eigen-${art}-${cs.season}`, saison: cs.season, text }].slice(-12) }
+      };
+    });
+  };
+  const onMitgliederAntrag = (antragId, ja) => {
+    setCareerState(cs => {
+      const vm = cs.vereinsMitglieder;
+      const v = vm?.versammlung;
+      const a = v?.antraege.find(x => x.id === antragId);
+      if (!a) return cs;
+      if (ja && a.kosten && cs.budget < a.kosten) return cs;
+      let stimmung = vm.stimmung, fan = 0, trainer = 0, beitrag = vm.beitrag, budgetNeu = cs.budget;
+      if (a.id === "entlastung") { stimmung += a.ok ? 3 : -6; fan += a.ok ? 1 : -2; trainer += a.ok ? 0 : -8; }
+      else if (a.id === "beitrag") { stimmung += ja ? 6 : -6; fan += ja ? 1 : 0; if (ja) beitrag = a.neuerBeitrag; }
+      else if (a.id === "fanprojekt") { stimmung += ja ? 5 : -4; fan += ja ? 2 : 0; if (ja) budgetNeu -= a.kosten; }
+      else if (a.id === "rechenschaft") { stimmung += ja ? 3 : -6; trainer += ja ? -5 : 0; }
+      else if (a.id === "investor") { stimmung += ja ? 5 : -5; }
+      else if (a.id === "ticket") { stimmung += ja ? 5 : -5; fan += ja ? 1 : -1; }
+      else if (a.id === "investorgrenze") { stimmung += ja ? 5 : -5; }
+      else if (a.id === "sponsortrennung") {
+        if (ja && cs[a.slot]?.firma === a.firma) { stimmung += 6; fan += 3; budgetNeu -= a.kosten; }
+        else if (ja) { return cs; }
+        else { stimmung -= 5; fan -= 2; }
+      }
+      else if (a.id === "dauerkarte") { stimmung += ja ? 5 : -4; fan += ja ? 1 : 0; }
+      else if (a.id === "ausbau") { stimmung += ja ? 5 : -4; fan += ja ? 1 : -1; if (ja) budgetNeu += a.zuschuss; }
+      const rest = v.antraege.filter(x => x.id !== antragId);
+      const text = `Jahreshauptversammlung: ${a.titel} — ${ja ? a.jaText : a.neinText}.`;
+      let divsNeu = cs.divisions;
+      if (a.id === "ticket" && ja) {
+        const d0 = cs.divisions[managerDivId], st0 = d0.stadien[profile.team], gen = {};
+        STADION_KATEGORIEN.forEach(k => { gen[k] = { ...st0[k], ticketpreis: Math.max(1, Math.round(st0[k].ticketpreis * 0.9)) }; });
+        divsNeu = { ...cs.divisions, [managerDivId]: { ...d0, stadien: { ...d0.stadien, [profile.team]: { ...st0, ...gen } } } };
+      }
+      const sponsorWeg = a.id === "sponsortrennung" && ja ? { [a.slot]: null } : {};
+      return {
+        ...cs, ...sponsorWeg, budget: budgetNeu, divisions: divsNeu,
+        trainerZufriedenheit: Math.max(0, Math.min(100, (cs.trainerZufriedenheit ?? 70) + trainer)),
+        fanclub: fan ? { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) + fan)) } : cs.fanclub,
+        vereinsMitglieder: { ...vm, beitrag, investorGrenze: a.id === "investorgrenze" && ja ? a.grenze : vm.investorGrenze, dauerkartenRabatt: a.id === "dauerkarte" && ja ? a.neuerRabatt : vm.dauerkartenRabatt, stimmung: Math.max(0, Math.min(100, stimmung)), versammlung: rest.length ? { ...v, antraege: rest, eigeneErledigt: a.id === "ausbau" ? [...(v.eigeneErledigt || []), "ausbau"] : v.eigeneErledigt } : null, letzteVersammlungSaison: rest.length ? vm.letzteVersammlungSaison : cs.season, beschluesse: [...(vm.beschluesse || []), { id: `${antragId}-${cs.season}`, saison: cs.season, text }].slice(-12) }
+      };
+    });
+  };
+
+  // ===== Investoren (50+1) =====
+  const investorStandardState = { beteiligungen: [], angebote: [], sperreBis: -1, protest: null, letzteAnfrage: null };
+  const vereinsWertJetzt = berechneVereinsWert(division.squads[profile.team], managerDivId, division.stadien[profile.team], markenwert);
+  const onInvestorAnnehmen = (angebot) => {
+    // Grössere Einstiege brauchen die Zustimmung der Mitglieder (sofern es ein Mitgliedermodell gibt)
+    let abstimmung = null;
+    if (vereinsMitglieder && angebot.anteil >= MG_ABSTIMMUNG_AB_ANTEIL) {
+      const q = Math.max(0.02, Math.min(0.98, mgZustimmung(vereinsMitglieder, angebot) + (Math.random() - 0.5) * 0.1));
+      abstimmung = { quote: Math.round(q * 100), ok: q >= 0.5 };
+    }
+    if (abstimmung && !abstimmung.ok) {
+      setCareerState(cs => ({
+        ...cs,
+        investoren: { ...(cs.investoren || investorStandardState), angebote: ((cs.investoren || investorStandardState).angebote || []).filter(a => a.id !== angebot.id) },
+        vereinsMitglieder: cs.vereinsMitglieder ? { ...cs.vereinsMitglieder, stimmung: Math.max(0, cs.vereinsMitglieder.stimmung - 4), beschluesse: [...(cs.vereinsMitglieder.beschluesse || []), { id: `abst-${angebot.id}`, saison: cs.season, text: `Mitglieder lehnen den Einstieg von ${angebot.name} (${angebot.anteil} %) ab: ${abstimmung.quote} % Zustimmung. Der Deal scheitert.` }].slice(-12) } : cs.vereinsMitglieder
+      }));
+      return;
+    }
+    setCareerState(cs => {
+      const inv = cs.investoren || investorStandardState;
+      if (!(inv.angebote || []).some(a => a.id === angebot.id)) return cs;
+      if (investorSummeAnteil(inv) + angebot.anteil > investorGrenzeEff(cs.vereinsMitglieder)) return cs;
+      const staerke = investorProtestStaerke(angebot.typ, angebot.anteil);
+      const fanD = investorFanReaktion(angebot.typ, angebot.anteil);
+      return {
+        ...cs,
+        budget: cs.budget + angebot.preis,
+        investoren: {
+          ...inv,
+          beteiligungen: [...(inv.beteiligungen || []), { id: angebot.id, typ: angebot.typ, name: angebot.name, anteil: angebot.anteil, einstiegSaison: cs.season, einstiegsPreis: angebot.preis, ziel: angebot.ziel, zielVerfehlt: 0, summeDividende: 0 }],
+          angebote: [], sperreBis: cs.season,
+          protest: staerke > 0 ? { name: angebot.name, staerke, rest: 8 } : inv.protest
+        },
+        fanclub: { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) + fanD)) },
+        letzteInvestorEreignis: { art: "einstieg", saison: cs.season, md: cs.divisions[managerDivId].matchday, typ: angebot.typ },
+        vereinsMitglieder: abstimmung && cs.vereinsMitglieder ? { ...cs.vereinsMitglieder, beschluesse: [...(cs.vereinsMitglieder.beschluesse || []), { id: `abst-${angebot.id}`, saison: cs.season, text: `Mitglieder stimmen dem Einstieg von ${angebot.name} (${angebot.anteil} %) zu: ${abstimmung.quote} % Zustimmung.` }].slice(-12) } : cs.vereinsMitglieder
+      };
+    });
+  };
+  const onInvestorAblehnen = (angebot) => {
+    setCareerState(cs => ({ ...cs, investoren: { ...(cs.investoren || investorStandardState), angebote: ((cs.investoren || investorStandardState).angebote || []).filter(a => a.id !== angebot.id) } }));
+  };
+  const onInvestorAnfragen = () => {
+    const inv = investoren || investorStandardState;
+    const la = inv.letzteAnfrage;
+    if (la && la.saison === season && division.matchday - la.md < 8) return;
+    if (season <= (inv.sperreBis ?? -1) || (inv.angebote || []).length >= 2) return;
+    const angebot = generiereInvestorAngebot({ managerDivId, divisionTeams: division.teams, vereinsWert: vereinsWertJetzt, markenwert, fanBonus: fanclub.unterstuetzungsBonus, inv, season, maxGesamt: investorGrenzeEff(vereinsMitglieder) });
+    setCareerState(cs => {
+      const i = cs.investoren || investorStandardState;
+      return { ...cs, investoren: { ...i, letzteAnfrage: { saison: cs.season, md: cs.divisions[managerDivId].matchday, erfolg: !!angebot }, angebote: angebot ? [...(i.angebote || []), angebot] : (i.angebote || []) } };
+    });
+  };
+  const onInvestorRueckkauf = (b) => {
+    const preis = investorRueckkaufPreis(b, vereinsWertJetzt);
+    setCareerState(cs => {
+      const inv = cs.investoren || investorStandardState;
+      if (!(inv.beteiligungen || []).some(x => x.id === b.id) || cs.budget < preis || b.einstiegSaison >= cs.season) return cs;
+      const fanD = Math.round(INVESTOR_TYPEN[b.typ].protest * b.anteil / 6);
+      return {
+        ...cs, budget: cs.budget - preis,
+        investoren: { ...inv, beteiligungen: inv.beteiligungen.filter(x => x.id !== b.id) },
+        fanclub: { ...cs.fanclub, unterstuetzungsBonus: Math.max(-25, Math.min(FAN_UNTERSTUETZUNG_MAX, (cs.fanclub.unterstuetzungsBonus || 0) + fanD)) }
+      };
     });
   };
 
@@ -25775,6 +27630,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     return <SpieltagErgebnisseModal info={spieltagPopup} managerTeam={profile.team} onClose={() => setSpieltagPopup(null)} />;
   }
 
+  if (letzteJahresWahl) {
+    return <JahresWahlGala wahl={letzteJahresWahl} managerTeam={profile.team} onClose={() => setCareerState(cs => ({ ...cs, letzteJahresWahl: null }))} />;
+  }
+
   if (pressekonferenz && pressekonferenz.aktuellerIndex < pressekonferenz.fragen.length) {
     return <PressekonferenzModal pressekonferenz={pressekonferenz} onAntwort={onPressekonferenzAntwort} />;
   }
@@ -25980,6 +27839,30 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           </div>
         )}
 
+        {offenesTestspielAnzeige && !offenesTestspielAnzeige.supercup && (offenesTestspielAnzeige.optionen || []).length > 1 && (
+          <div className="border border-emerald-800 rounded p-3 space-y-2" style={{ backgroundColor: "var(--fm-surface)" }}>
+            <div className="text-[11px] uppercase tracking-wider text-emerald-400/80">Testspiel — Gegner wählen</div>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {offenesTestspielAnzeige.optionen.map((o, i) => {
+                const aktiv = o.gegner === offenesTestspielAnzeige.gegner;
+                const beschr = o.art === "liga" ? "Ligakonkurrent · Heimspiel"
+                  : o.art === "amateur" ? "Amateurverein · Heimspiel · leichter Gegner, halbes Verletzungsrisiko"
+                  : o.heim ? "Auslandsklub · Heimspiel · Gegner verlangt Gage (40 % der Tickets)"
+                  : "Auslandsklub · Auswärts · Reisekosten, dafür Antrittsgeld";
+                return (
+                  <button key={i} onClick={() => setCareerState(cs => {
+                    const upd = liste => (liste || []).map(t => t.id === offenesTestspielAnzeige.id ? { ...t, gegner: o.gegner, art: o.art, heim: o.heim, rating: o.rating ?? null } : t);
+                    return { ...cs, testspiele: { ...cs.testspiele, vorsaison: upd(cs.testspiele.vorsaison), winter: cs.testspiele.winter ? upd(cs.testspiele.winter) : cs.testspiele.winter } };
+                  })} className={`text-left rounded border p-2 text-xs ${aktiv ? "border-amber-400/70 text-amber-300" : "border-emerald-700 text-emerald-300 hover:border-emerald-500"}`}>
+                    <div className="font-semibold truncate">{o.gegner}{o.rating ? ` (Stärke ${o.rating})` : ""}</div>
+                    <div className="text-[10px] text-emerald-500 mt-0.5">{beschr}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {klickFehler && (
           <div className="border border-red-500/50 rounded p-3 space-y-2" style={{ backgroundColor: "rgba(239,68,68,0.08)" }}>
             <div className="text-red-300 font-bold text-xs">Beim Klick ist ein Fehler aufgetreten:</div>
@@ -26001,7 +27884,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
                 {naechsterGegnerInfo.typ === "pokal" && <Medal size={12} />}
                 {naechsterGegnerInfo.typ === "europapokal" && <Trophy size={12} />}
                 {naechsterGegnerInfo.typ === "testspiel" && <Play size={12} />}
-                {naechsterGegnerInfo.typ === "pokal" ? `Pokal (${naechsterGegnerInfo.label})` : naechsterGegnerInfo.typ === "europapokal" ? naechsterGegnerInfo.label : naechsterGegnerInfo.typ === "testspiel" ? "Testspiel" : "Nächster Gegner"}: {naechsterGegnerInfo.heim === null ? "gegen" : naechsterGegnerInfo.heim ? "vs" : "bei"}
+                {naechsterGegnerInfo.typ === "pokal" ? `Pokal (${naechsterGegnerInfo.label})` : naechsterGegnerInfo.typ === "europapokal" ? naechsterGegnerInfo.label : naechsterGegnerInfo.typ === "testspiel" ? (naechsterGegnerInfo.supercup ? "DFL-Supercup" : "Testspiel") : "Nächster Gegner"}: {naechsterGegnerInfo.heim === null ? "gegen" : naechsterGegnerInfo.heim ? "vs" : "bei"}
                 {naechsterGegnerInfo.gegner && <VereinsWappen teamName={naechsterGegnerInfo.gegner} size={14} />}
                 {" "}{naechsterGegnerInfo.gegner}{naechsterGegnerInfo.datumAnzeige && ` · ${formatDatum(naechsterGegnerInfo.datumAnzeige)}`}
               </div>
@@ -26040,7 +27923,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
                 <Play size={14} /> {laenderspielPause || LAENDERSPIEL_FENSTER.some(f => f.start === blMatchdayReferenz)
                   ? "Länderspielpause abwarten"
                   : ((division.matchday === 0 ? (testspiele.vorsaison || []).find(t => !t.ergebnis) : null) || (testspiele.winter || []).find(t => !t.ergebnis))
-                  ? "Testspiel austragen"
+                  ? ((((division.matchday === 0 ? (testspiele.vorsaison || []).find(t => !t.ergebnis) : null) || (testspiele.winter || []).find(t => !t.ergebnis))?.supercup) ? "DFL-Supercup austragen" : "Testspiel austragen")
                   : europaSpielHeute
                   ? `${EUROPAPOKAL_NAMEN[europapokal.wettbewerb].kurz}-Spiel austragen`
                   : pokal?.ausgeloseRunde && blMatchdayReferenz >= (pokal.ausgeloseRunde.spielbarAb ?? 0)
@@ -26097,12 +27980,12 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           // verloren, nur weil zügig weitergeklickt wurde.
           const normalisiere = (typ, bericht) => {
             const label = typ === "liga" ? "Spielbericht"
-              : typ === "pokal" ? `Spielbericht — Pokal (${bericht.rundenLabel === "finale" ? "Finale" : `Runde ${bericht.rundenLabel}`})`
-              : typ === "testspiel" ? "Spielbericht — Testspiel"
+              : typ === "pokal" ? `Spielbericht — Pokal (${bericht.rundenLabel === "Finale" ? "Finale" : `Runde ${bericht.rundenLabel}`})`
+              : typ === "testspiel" ? (bericht.supercup ? "Spielbericht — DFL-Supercup" : "Spielbericht — Testspiel")
               : `Spielbericht — ${EUROPAPOKAL_NAMEN[bericht.wettbewerb].kurz}`;
             const scoreZeile = typ === "liga" ? `${bericht.heim} ${bericht.tHeim}:${bericht.tGast} ${bericht.gast}`
-              : typ === "pokal" ? `${bericht.heim} ${bericht.tHeim}:${bericht.tGast} ${bericht.gast}${bericht.elfmeter ? ` n.E. (${bericht.elfmeter} weiter)` : ""}`
-              : typ === "testspiel" ? `${profile.team} ${bericht.tHeim}:${bericht.tGast} ${bericht.gegner}`
+              : typ === "pokal" ? `${bericht.heim} ${bericht.tHeim}:${bericht.tGast} ${bericht.gast}${bericht.elfmeter ? ` n.E. (${bericht.elfmeter} weiter)` : bericht.verlaengerung ? " n.V." : ""}`
+              : typ === "testspiel" ? `${bericht.testAuswaerts ? bericht.gegner : profile.team} ${bericht.testAuswaerts ? bericht.tGast : bericht.tHeim}:${bericht.testAuswaerts ? bericht.tHeim : bericht.tGast} ${bericht.testAuswaerts ? profile.team : bericht.gegner}${bericht.supElfmeter ? (bericht.supGewonnen ? " n.E. (Sieg)" : " n.E. (Niederlage)") : ""}${bericht.supercup && bericht.supPraemie ? ` · Prämie ${bericht.supPraemie.toLocaleString("de-CH")} €` : ""}${bericht.verletzte && bericht.verletzte.length ? ` · Verletzt: ${bericht.verletzte.map(v => `${v.name} (${v.tage} Tage)`).join(", ")}` : ""}${bericht.testReisekosten ? ` · Reisekosten ${bericht.testReisekosten.toLocaleString("de-CH")} €` : ""}${bericht.testGage ? ` · Gage ${bericht.testGage.toLocaleString("de-CH")} €` : ""}${bericht.testAntrittsgeld ? ` · Antrittsgeld ${bericht.testAntrittsgeld.toLocaleString("de-CH")} €` : ""}`
               : bericht.text;
             return { typ, bericht, label, scoreZeile };
           };
@@ -26187,7 +28070,7 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
           {tab === "nationalmannschaft" && bundestrainerAmt && <NationalmannschaftView divisions={divisions} bundestrainerAmt={bundestrainerAmt} onNationalkaderSetzen={onNationalkaderSetzen} onNationalformationSetzen={onNationalformationSetzen} onRuecktritt={onBundestrainerRuecktritt} onKapitaenSetzen={onNationalkapitaenSetzen} turnierLaeuft={!!turnierspiel} managerDivId={managerDivId} season={season} trophaeen={trophaeen} />}
           {tab === "spielplan" && <SpielplanView division={division} managerTeam={profile.team} testspiele={testspiele} season={season} pokal={pokal} europapokal={europapokal} aktuellesDatum={datum} trainingslager={trainingslager} spielHistorie={spielHistorie} />}
           {tab === "kader" && <KaderView squad={division.squads[profile.team]} kapitaenId={kapitaenId} elfmeterSchuetzeId={elfmeterSchuetzeId} freistossSchuetzeId={freistossSchuetzeId} managerDivId={managerDivId} season={season} datum={datum} stab={stab} trophaeen={trophaeen} teamName={profile.team} onJugendfoerderungUmschalten={onJugendfoerderungUmschalten} onLeihoptionKaufen={onLeihoptionKaufen} meineAusgeliehenenSpieler={meineAusgeliehenenSpieler} alleDivisionen={divisions} schuetzenManuell={schuetzenManuell} onSchuetzeSetzen={onStandardSchuetzeSetzen} onSchuetzenAutomatisch={onStandardSchuetzenAutomatisch} verkaufsliste={verkaufsliste} eingehendeAngebote={eingehendeAngebote} onAufMarktSetzen={onSpielerAufMarktSetzen} onVonMarktNehmen={onSpielerVonMarktNehmen} />}
-          {tab === "vertraege" && <SpielervertraegeView verkaufsliste={verkaufsliste} eingehendeAngebote={eingehendeAngebote} kapitaenId={kapitaenId} onAufMarktSetzen={onSpielerAufMarktSetzen} onVonMarktNehmen={onSpielerVonMarktNehmen} ligaSpiele={division.table?.[profile.team]?.sp || 0} squad={division.squads[profile.team]} managerDivId={managerDivId} season={season} datum={datum} onVertragVerlaengern={onSpielerVertragVerlaengern} letzteVertragsverhandlung={careerState.letzteVertragsverhandlung} vertragGesperrt={vertragAblehnungenSaison === season ? vertragGesperrt : {}} beraterVerlaengerungsAngebote={beraterVerlaengerungsAngebote} onBeraterVerlaengerungAnnehmen={onBeraterVerlaengerungAnnehmen} onBeraterVerlaengerungAblehnen={onBeraterVerlaengerungAblehnen} gehaltsforderungen={gehaltsforderungen} onForderungAnnehmen={onGehaltsforderungAnnehmen} onForderungAblehnen={onGehaltsforderungAblehnen} />}
+          {tab === "vertraege" && <SpielervertraegeView verkaufsliste={verkaufsliste} eingehendeAngebote={eingehendeAngebote} kapitaenId={kapitaenId} onAufMarktSetzen={onSpielerAufMarktSetzen} onVonMarktNehmen={onSpielerVonMarktNehmen} ligaSpiele={division.table?.[profile.team]?.sp || 0} squad={division.squads[profile.team]} managerDivId={managerDivId} season={season} datum={datum} onVertragVerlaengern={onSpielerVertragVerlaengern} letzteVertragsverhandlung={careerState.letzteVertragsverhandlung} vertragGesperrt={vertragAblehnungenSaison === season ? vertragGesperrt : {}} beraterVerlaengerungsAngebote={beraterVerlaengerungsAngebote} onBeraterVerlaengerungAnnehmen={onBeraterVerlaengerungAnnehmen} onBeraterVerlaengerungAblehnen={onBeraterVerlaengerungAblehnen} gehaltsforderungen={gehaltsforderungen} onForderungAnnehmen={onGehaltsforderungAnnehmen} onForderungGegenangebot={onGehaltsforderungGegenangebot} onForderungAblehnen={onGehaltsforderungAblehnen} />}
           {tab === "taktik" && (
             <TaktikView
               verkaufsliste={verkaufsliste}
@@ -26331,6 +28214,8 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
               onAngebotAblehnen={onEingehendesAngebotAblehnen}
               verkaufsRechte={careerState.verkaufsRechte || []}
               onRueckkauf={onRueckkaufOption}
+              onRueckkaufVerzichten={onRueckkaufVerzichten}
+              onEigengewaechsVerzichten={onEigengewaechsVerzichten}
               onEigengewaechsRueckholen={onEigengewaechsRueckholen}
               spielerberaterAngebote={spielerberaterAngebote}
               onSpielerberaterAngebotAnnehmen={onSpielerberaterAngebotAnnehmen}
@@ -26395,8 +28280,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
               onAnnehmen={onBannerAnnehmen}
               onAblehnen={onBannerAblehnen}
               onNamensSponsorAnnehmen={onNamensSponsorAnnehmen}
+              namensHinweis={namensHinweis}
               onNamensSponsorAblehnen={onNamensSponsorAblehnen}
               onTrikotAngeboteEinholen={onTrikotAngeboteEinholen}
+              onSponsorKuendigen={onSponsorKuendigen}
               onTrikotsponsorWaehlen={onTrikotsponsorWaehlen}
               onAermelAngeboteEinholen={onAermelAngeboteEinholen}
               onAermelsponsorWaehlen={onAermelsponsorWaehlen}
@@ -26434,6 +28321,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
               onErgebnisSchliessen={() => setMarketingErgebnis(null)}
               markenHistorie={(saisonBilanzen || []).filter(b => typeof b.markenwert === "number").sort((x, y) => x.saison - y.saison).map(b => ({ saison: b.saison, markenwert: b.markenwert }))}
             />
+          )}
+          {tab === "investoren" && (
+            <InvestorenView mitglieder={vereinsMitglieder} investoren={investoren} vereinsWert={vereinsWertJetzt} budget={budget} season={season} matchday={division.matchday} istLigaGeeignet={divisionTier(managerDivId) <= 3}
+              onAnnehmen={onInvestorAnnehmen} onAblehnen={onInvestorAblehnen} onAnfragen={onInvestorAnfragen} onRueckkauf={onInvestorRueckkauf} />
           )}
           {tab === "stadion" && (
             <StadionView
@@ -26475,7 +28366,9 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
               onPreisSetzen={onStadionTicketpreisSetzen}
               onUmbauen={onStadionUmbauen}
               onSaisonkartenVerkaufen={onSaisonkartenVerkaufen}
+              dkHinweis={(vereinsMitglieder?.dauerkartenRabatt ?? 0) > 0 ? `Mitglieder-Rabatt auf Dauerkarten: ${Math.round(vereinsMitglieder.dauerkartenRabatt * 100)} % (gilt für ca. ${Math.floor(vereinsMitglieder.anzahl * 0.25).toLocaleString("de-CH")} Karten).` : null}
               onNamensSponsorAnnehmen={onNamensSponsorAnnehmen}
+              namensHinweis={namensHinweis}
               onNamensSponsorAblehnen={onNamensSponsorAblehnen}
               onStadionNameSetzen={onStadionNameSetzen}
               onInfrastrukturKaufen={onInfrastrukturKaufen}
@@ -26548,6 +28441,10 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
             const zielStand = (ziele || []).map(z => ({ ...z, erfuellt: bewerteZiel(z.id, zielKontext) }));
             return <VorstandView ziele={ziele} zielStand={zielStand} archiv={pressearchiv} historie={vorstandHistorie} season={season} saisonLabel={`Saison ${season}/${String(season + 1).slice(-2)}`} />;
           })()}
+          {tab === "mitglieder" && (
+            <MitgliederView vm={vereinsMitglieder} fanclub={fanclub} managerDivId={managerDivId} saisonsImAmt={anzahlSaisonsImAmt} season={season} budget={budget}
+              onStarten={onMitgliederStarten} onBeitrag={onMitgliederBeitrag} onAntrag={onMitgliederAntrag} onEigenerAntrag={onMitgliederEigenerAntrag} onEigenerAntragArt={onMitgliederEigenerAntragArt} stadion={division.stadien[profile.team]} />
+          )}
           {tab === "fanclub" && (
             <FanclubView
               fanclub={fanclub}
@@ -26826,7 +28723,7 @@ function App() {
       // Bewusst niedrig gestartet (statt dem alten Pauschalwert 50) — ein Oberligist ist zu Beginn
       // praktisch unbekannt, nicht schon eine "solide Regionalmarke"; siehe markenwertDeckel.
       markenwert: Math.round(markenwertDeckel(managerDivId) * 0.55),
-      pokal: initialerPokal(divisions),
+      pokal: initialerPokal(divisions, profile.team),
       trophaeen: [],
       saisonHistorie: [],
       trikotsponsor: null,
@@ -26870,7 +28767,7 @@ function App() {
       vereinsheim: initialerVereinsheim(),
       trainingsmaterial: initialesTrainingsmaterial(),
       fanclub: initialerFanclub(managerDivId),
-      testspiele: { vorsaison: generiereTestspiele(divisions[managerDivId], profile.team, 2), winter: null },
+      testspiele: { vorsaison: generiereTestspiele(divisions[managerDivId], profile.team, 2, divisions), winter: null },
       tvGeldProSpieltag: 0,
       europapokal: profile.easterEgg ? initialerEuropapokal("CL", season, profile.team, Math.floor(Math.random() * 1000000)) : null,
       // Easter Egg: gleich als Bundestrainer starten, inkl. vorausgewähltem Kader aus den 23 stärksten
