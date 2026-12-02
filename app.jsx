@@ -1276,12 +1276,27 @@ const CO_TRAINER_ANTEIL = 0.35;
 // günstig (weiterhin über CO_TRAINER_ANTEIL berechnet).
 const PERSONAL_LOHN_SPITZENFAKTOR = 0.75;
 
+// Build 218: Stabslöhne rollenabhängig. Frühere Version bezahlte ALLE Rollen (auch Platzwart) mit 35-75 % der
+// Cheftrainer-Spanne — in der Bundesliga bis 6,75 Mio €, mehr als ein Stammspieler. Jetzt gibt es je Liga eine
+// Spanne für den bestbezahlten Stabsposten (Assistenztrainer) und je Rolle einen Anteil davon.
+// ALLE ZAHLEN SIND SCHÄTZUNGEN (keine verlässlichen Marktdaten für diese Rollen), grob an der Branche orientiert.
+const STAB_LOHN_BEREICH = { BL: [250000, 1800000], L2: [70000, 450000], L3: [30000, 150000], RL: [15000, 75000], OL: [3000, 14000] };
+const STAB_LOHN_FAKTOR = {
+  assistent: 1, torwart: 0.45, defensive: 0.4, stuermer: 0.4, standard: 0.3, mental: 0.35,
+  scout: 0.5, arzt: 0.5, platzwart: 0.1, material: 0.1, marketing: 0.5, unterhalt: 0.15, psychologe: 0.35,
+  akademieleiter: 0.4, jugendtrainer: 0.3, jugendtrainer17: 0.25, jugendtrainer15: 0.2, jugendtrainer13: 0.15,
+  jugendkoordinator: 0.15, ernaehrung: 0.25
+};
+function stabJahresgehalt(rolle, divisionId, frakt) {
+  const [lo, hi] = STAB_LOHN_BEREICH[divisionId] || STAB_LOHN_BEREICH.OL;
+  const roh = (lo + Math.pow(Math.max(0, Math.min(1, frakt)), 1.6) * (hi - lo)) * (STAB_LOHN_FAKTOR[rolle] ?? 0.3);
+  const schritt = roh >= 20000 ? 250 : 50;
+  return Math.max(schritt, Math.round(roh / schritt) * schritt);
+}
+
 function generateStabKandidaten(rolle, divisionId, season, salt = 0) {
   const rng = rngFor(`stab|${rolle}|${divisionId}|s${season}|${salt}`);
   const anzahl = 7;
-  const [trainerLo, trainerHi] = TRAINERLOHN_BEREICH[divisionId] || TRAINERLOHN_BEREICH.OL;
-  const lo = trainerLo * CO_TRAINER_ANTEIL;
-  const hi = trainerHi * PERSONAL_LOHN_SPITZENFAKTOR;
   const kandidaten = [];
   // Gleichmässig über die Bandbreite verteilt (statt rein unabhängigem Zufall) — verhindert grosse,
   // unvorhersehbare Qualitätslücken zwischen den Kandidaten und sorgt für eine saubere Staffelung
@@ -1294,7 +1309,7 @@ function generateStabKandidaten(rolle, divisionId, season, salt = 0) {
     const rating = Math.round(segmentStart + rng() * segmentGroesse);
     const alter = randInt(rng, 30, 62);
     const frakt = Math.max(0, Math.min(1, (rating - ratingMin) / (ratingMax - ratingMin)));
-    const jahresgehalt = Math.round((lo + Math.pow(frakt, 1.6) * (hi - lo)) / 250) * 250;
+    const jahresgehalt = stabJahresgehalt(rolle, divisionId, frakt);
     kandidaten.push({
       id: `${rolle}-${salt}-${i}`,
       rolle,
@@ -10078,13 +10093,68 @@ function ermittleSaisonStatistiken(division) {
    Verein (Europapokal) bzw. Deutschland unter dem Bundestrainer haben echte Ergebnisse.
    ========================================================================= */
 const JW_RATING_GEWICHT = { TW: 0.9, IV: 0.75, AV: 0.65, ZM: 0.58, OM: 0.5, ST: 0.5 };
-const JW_TIER_FAKTOR = { BL: 1, L2: 0.6 };
+const JW_TIER_FAKTOR = { BL: 1, L2: 0.6, AUS: 0.97 };
 const JW_MIN_SPIELE = 12;
 const JW_EURO_PUNKTE = { Sieger: 40, Finale: 28, Halbfinale: 20, Viertelfinale: 14, Achtelfinale: 9, Zwischenrunde: 6, Ligaphase: 4 };
 const JW_EURO_FAKTOR = { CL: 1, EL: 0.65, ECL: 0.45 };
 const JW_TURNIER_PUNKTE = { Sieger: 45, Finale: 32, Halbfinale: 24, Viertelfinale: 16, Achtelfinale: 9, Gruppenphase: 4, "Nicht qualifiziert": 0 };
 const JW_TURNIER_SLOTS = ["Sieger", "Finale", "Halbfinale", "Halbfinale", "Viertelfinale", "Viertelfinale", "Viertelfinale", "Viertelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale"];
 const JW_TITEL = { europa: "Spieler des Jahres Europa", welt: "Weltfussballer" };
+
+// Ausländische Stars (Build 217): Im Spiel gibt es nur deutsche Ligen, die Wahl zum Spieler des Jahres wäre sonst
+// immer ein Bundesliga-Duell. Darum treten bis zu 14 FREI ERFUNDENE Weltstars aus den Topligen an. Sie sind
+// deterministisch (Name, Nation, Position je Slot fest; Alter läuft mit den Saisons, nach ~15 Jahren folgt ein
+// neuer Spieler im Slot) — Stärke, Tore, Titel und Europapokal-Abschneiden sind SCHÄTZUNGEN, nicht simuliert.
+const JW_AUSLAND_NATIONEN = ["Spanien", "Frankreich", "Brasilien", "Argentinien", "Portugal", "Italien", "Niederlande", "Belgien", "Dänemark", "Kroatien", "Marokko", "Senegal", "Uruguay", "Kolumbien"];
+const JW_AUSLAND_POS = ["ST", "OM", "ST", "ZM", "OM", "IV", "ST", "AV", "ZM", "TW", "OM", "IV", "ST", "ZM"];
+const JW_AUSLAND_NAMEN = {
+  Spanien: [["Dario", "Mateo", "Ruben", "Alvaro", "Hugo", "Adrian"], ["Navarro", "Quintana", "Bermudez", "Salcedo", "Ortuño", "Valdés"]],
+  Frankreich: [["Maxime", "Lucien", "Théo", "Enzo", "Rayan", "Mathis"], ["Delorme", "Vasseur", "Tellier", "Brissac", "Gauthier", "Lefèvre"]],
+  Brasilien: [["Rafael", "Thiago", "Caio", "Vitor", "Murilo", "Danilo"], ["Almeida", "Teixeira", "Bragança", "Nogueira", "Cavalcanti", "Moraes"]],
+  Argentinien: [["Ezequiel", "Tomás", "Joaquín", "Bautista", "Nicolás", "Facundo"], ["Ferraro", "Castellano", "Ibarra", "Quiroga", "Benítez", "Acosta"]],
+  Portugal: [["Tiago", "Diogo", "Gonçalo", "Duarte", "Rodrigo", "Nuno"], ["Sequeira", "Bastos", "Figueira", "Pestana", "Cardoso", "Lacerda"]],
+  Italien: [["Matteo", "Lorenzo", "Federico", "Riccardo", "Gianluca", "Davide"], ["Rinaldi", "Carbone", "Moretti", "Gentile", "Bellini", "Sorrentino"]],
+  Niederlande: [["Daan", "Sem", "Thijs", "Luuk", "Jesse", "Bram"], ["van Houten", "de Wit", "Verbeek", "Kuipers", "Hoekstra", "Mulder"]],
+  Belgien: [["Arne", "Wout", "Jelle", "Thibaut", "Yannick", "Senne"], ["Claes", "Verhulst", "Dewaele", "Maertens", "Peeters", "Lambrecht"]],
+  Dänemark: [["Mikkel", "Frederik", "Rasmus", "Anders", "Kasper", "Jonas"], ["Holmgaard", "Vestergaard", "Lindholm", "Kjeldsen", "Bøgelund", "Thorsen"]],
+  Kroatien: [["Marko", "Domagoj", "Josip", "Filip", "Tin", "Ivan"], ["Horvat", "Babić", "Tomić", "Šarić", "Jurić", "Vidović"]],
+  Marokko: [["Youssef", "Amine", "Ilyas", "Hamza", "Zakaria", "Anas"], ["El Idrissi", "Benali", "Haddadi", "Ouazzani", "Amrani", "Tahiri"]],
+  Senegal: [["Mamadou", "Ibrahima", "Cheikh", "Pape", "Moussa", "Idrissa"], ["Diallo", "Sarr", "Ndiaye", "Faye", "Mbaye", "Thiam"]],
+  Uruguay: [["Santiago", "Agustín", "Federico", "Maximiliano", "Bruno", "Emiliano"], ["Pereyra", "Techera", "Olivera", "Lacalle", "Cabrera", "Ferrer"]],
+  Kolumbien: [["Andrés", "Sebastián", "Camilo", "Brayan", "Duván", "Mateo"], ["Restrepo", "Ospina", "Caicedo", "Mosquera", "Zapata", "Villamil"]]
+};
+const JW_AUSLAND_EURO_SLOTS = ["Sieger", "Finale", "Halbfinale", "Halbfinale", "Viertelfinale", "Viertelfinale", "Viertelfinale", "Viertelfinale", "Achtelfinale", "Achtelfinale", "Achtelfinale", "Zwischenrunde", "Zwischenrunde", "Ligaphase"];
+
+function jwAuslandsStars(season, kandidaten) {
+  const ratings = kandidaten.map(c => c.p.rating).sort((a, b) => b - a).slice(0, 5);
+  const ref = ratings.length ? ratings.reduce((t, x) => t + x, 0) / ratings.length : 80;
+  const clubs = EURO_VEREINE_CL.slice(0, 14);
+  const alterAdj = a => a <= 20 ? -8 : a === 21 ? -5 : a === 22 ? -3 : a === 23 ? -2 : a <= 25 ? -1 : a <= 30 ? 0 : a === 31 ? -2 : a === 32 ? -4 : -6;
+  const sterne = JW_AUSLAND_NATIONEN.map((nation, k) => {
+    const gen = Math.floor((season + k * 5) / 15);
+    const alter = 19 + ((season + k * 5) % 15);
+    const rng = rngFor(`jw-star-${k}-${gen}`);
+    const q = rng();
+    const [vn, nn] = JW_AUSLAND_NAMEN[nation];
+    const name = `${pick(rng, vn)} ${pick(rng, nn)}`;
+    const pos = JW_AUSLAND_POS[k];
+    const rating = Math.max(70, Math.min(99, Math.round(ref - 1 + (q - 0.5) * 8 + alterAdj(alter) + (Math.random() - 0.5) * 3)));
+    const clubIdx = (k * 3 + Math.floor(season / 3)) % clubs.length;
+    const rel = Math.max(0, Math.min(1, 0.6 * q + 0.4 * (1 - clubIdx / clubs.length)));
+    const d = rating - ref;
+    const tore = pos === "TW" ? 0 : Math.max(0, Math.round(({ ST: 18, OM: 11, ZM: 6, AV: 4, IV: 3 })[pos] + d * 0.8 + (Math.random() - 0.5) * 8));
+    const vorl = pos === "TW" ? 0 : Math.max(0, Math.round(({ ST: 7, OM: 10, ZM: 7, AV: 6, IV: 2 })[pos] + d * 0.4 + (Math.random() - 0.5) * 6));
+    return {
+      p: { id: `ausl-${k}-${gen}`, name, pos, posName: (POSITIONEN.find(x => x.code === pos) || {}).name || pos, alter, rating, tore, vorlagen: vorl, gelb: 0, rot: 0, spiele: 30, nationalitaet: nation },
+      team: clubs[clubIdx], rel, q,
+      meister: Math.random() < 0.15 + 0.45 * rel, pokal: Math.random() < 0.1 + 0.2 * rel,
+      turnierFallback: ["Viertelfinale", "Achtelfinale", "Achtelfinale", "Gruppenphase"][Math.floor(Math.random() * 4)]
+    };
+  });
+  // Europapokal-Abschneiden: nach Klubstärke plus Zufall auf die Stufen verteilt
+  sterne.map(x => ({ x, w: x.rel + Math.random() * 0.5 })).sort((a, b) => b.w - a.w).forEach((e, i) => { e.x.euroStufe = JW_AUSLAND_EURO_SLOTS[i] || "Ligaphase"; });
+  return sterne;
+}
 
 function jwEuropaStufeManager(ep) {
   if (!ep) return null;
@@ -10142,6 +10212,12 @@ function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, manag
     }));
   });
   if (kandidaten.length < 3) return null;
+  const auslandStars = jwAuslandsStars(season, kandidaten);
+  auslandStars.forEach(st => {
+    const p = st.p;
+    const wertung = p.rating * (JW_RATING_GEWICHT[p.pos] ?? 0.5) + p.tore * 4 + p.vorlagen * 2;
+    kandidaten.push({ p, team: st.team, divId: "AUS", eff: wertung, star: st });
+  });
   const maxEff = Math.max(...kandidaten.map(c => c.eff * (JW_TIER_FAKTOR[c.divId] ?? 0.5)), 1);
   const maxEffTeam = {};
   kandidaten.forEach(c => { maxEffTeam[c.team] = Math.max(maxEffTeam[c.team] || 0, c.eff); });
@@ -10152,6 +10228,9 @@ function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, manag
 
   // Europapokal je Verein: eigener Verein echt, die übrigen BL-Spitzenteams nach Stärke geschätzt
   const euro = {};
+  const sterneZuerst = Math.random() >= 0.25; // in 1 von 4 Jahren hat ein deutscher Sieger Vorrang
+  const sterneEintragen = () => auslandStars.forEach(st => { if (!euro[st.team]) euro[st.team] = { wettbewerb: "CL", stufe: st.euroStufe }; });
+  if (sterneZuerst) sterneEintragen();
   const bl = divisions.BL;
   if (bl?.table?.length) {
     const tab = sortedTable(bl.table);
@@ -10173,6 +10252,7 @@ function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, manag
       euro[pokalsieger] = { wettbewerb: "EL", stufe: jwEuroStufeZiehen(rel) };
     }
   }
+  if (!sterneZuerst) sterneEintragen();
   const mStufe = jwEuropaStufeManager(europapokal);
   if (mStufe) euro[managerTeam] = { wettbewerb: europapokal.wettbewerb, stufe: mStufe };
   // Höchstens ein Sieger pro Wettbewerb — der eigene (echte) Sieg hat Vorrang
@@ -10202,8 +10282,13 @@ function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, manag
     let T = 0; const gruende = [];
     if (L >= 50) gruende.push("Topleistung in der Liga");
     if ((c.p.tore || 0) >= 10 || (c.p.vorlagen || 0) >= 10) gruende.push(`${c.p.tore || 0} Tore, ${c.p.vorlagen || 0} Vorlagen`);
-    if (meister[c.divId] === c.team) { T += c.divId === "BL" ? 10 : 5; gruende.push(c.divId === "BL" ? "Deutscher Meister" : "Zweitligameister"); }
-    if (pokalsieger && c.team === pokalsieger) { T += 5; gruende.push("Pokalsieger"); }
+    if (c.star) {
+      if (c.star.meister) { T += 10; gruende.push("Landesmeister"); }
+      if (c.star.pokal) { T += 5; gruende.push("Pokalsieger"); }
+    } else {
+      if (meister[c.divId] === c.team) { T += c.divId === "BL" ? 10 : 5; gruende.push(c.divId === "BL" ? "Deutscher Meister" : "Zweitligameister"); }
+      if (pokalsieger && c.team === pokalsieger) { T += 5; gruende.push("Pokalsieger"); }
+    }
     T *= 0.6 + 0.4 * share;
     let E = 0;
     const eu = euro[c.team];
@@ -10213,9 +10298,9 @@ function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, manag
     }
     let W = 0;
     if (turnier && c.p.nationalitaet) {
-      const st = turnier.stufen[c.p.nationalitaet];
+      const st = turnier.stufen[c.p.nationalitaet] || (c.star ? c.star.turnierFallback : undefined);
       const r = turnier.rang[c.p.id] ?? 99;
-      const rolle = r < 11 ? 1 : r < 23 ? 0.5 : 0;
+      const rolle = c.star ? 1 : r < 11 ? 1 : r < 23 ? 0.5 : 0;
       W = (JW_TURNIER_PUNKTE[st] || 0) * rolle;
       if (W > 0) gruende.push(st === "Sieger" ? `${turnier.name}-Sieger` : st === "Gruppenphase" ? `${turnier.name}-Teilnehmer` : `${st} bei der ${turnier.name}`);
     }
@@ -10237,7 +10322,7 @@ function ermittleJahresWahl({ divisions, season, europapokal, pokalsieger, manag
     }
     return top.map(x => ({
       id: x.b.c.p.id, name: x.b.c.p.name, verein: x.b.c.team, pos: x.b.c.p.pos, posName: x.b.c.p.posName, alter: x.b.c.p.alter,
-      rating: x.b.c.p.rating, nation: x.b.c.p.nationalitaet || null, punkte: Math.round(x.punkte * 10) / 10, gruende: x.b.gruende.slice(0, 4)
+      rating: x.b.c.p.rating, nation: x.b.c.p.nationalitaet || null, ausland: !!x.b.c.star, punkte: Math.round(x.punkte * 10) / 10, gruende: x.b.gruende.slice(0, 4)
     }));
   };
   return {
@@ -19664,6 +19749,7 @@ function JahresWahlGala({ wahl, managerTeam, onClose }) {
         </div>
         <Karte art="europa" />
         <Karte art="welt" />
+        {[...(wahl.europa?.top || []), ...(wahl.welt?.top || [])].some(x => x.ausland) && <div className="text-[10px] text-emerald-700 text-center">Spieler aus dem Ausland sind frei erfunden; ihre Stärke und Leistungen sind Schätzwerte (im Spiel gibt es nur deutsche Ligen).</div>}
         <button onClick={onClose} className="w-full bg-amber-500 hover:bg-amber-400 text-[#0b1f14] font-bold rounded py-2.5 text-sm">Weiter zur neuen Saison</button>
       </div>
     </div>
@@ -19709,9 +19795,11 @@ function PressekonferenzModal({ pressekonferenz, onAntwort }) {
    ÜBER / IMPRESSUM — Version, Updates, Neuigkeiten, Impressum, Datenschutz, Lizenzen
    ========================================================================= */
 const APP_VERSION = "1.0";
-const APP_BUILD = 216; // MUSS mit der Zahl in CACHE_NAME ("fussball-manager-v137") in sw.js übereinstimmen
-const APP_BUILD_DATUM = "30.11.2026, 14:00";
+const APP_BUILD = 218; // MUSS mit der Zahl in CACHE_NAME ("fussball-manager-v137") in sw.js übereinstimmen
+const APP_BUILD_DATUM = "30.11.2026, 20:00";
 const APP_NEUIGKEITEN = [
+  { build: 218, titel: "Realistischere Mitarbeiterlöhne", text: "Bisher kostete jede Stabsrolle (auch Platzwart oder Materialwart) so viel wie ein Co-Trainer, in der Bundesliga bis zu 6,75 Mio € und damit mehr als ein Stammspieler. Jetzt hängt der Lohn von der Rolle ab: Der Assistenztrainer ist der bestbezahlte Posten, Torwart-, Arzt-, Scout- und Marketingstellen liegen bei rund der Hälfte, Jugendtrainer darunter, Platz- und Materialwart bei etwa 10 % davon. Auch beim Aufstieg gilt dieselbe Rechnung. Die Zahlen sind Schätzwerte. Bestehende Verträge bleiben unverändert, neue Werte gelten für neue Verträge und Verlängerungen." },
+  { build: 217, titel: "Spieler des Jahres: Weltstars aus dem Ausland", text: "Bei der Wahl zum «Spieler des Jahres Europa» und zum «Weltfussballer» treten jetzt auch 14 frei erfundene Stars aus den Topligen Europas und Südamerikas an (Stärke, Tore, Titel und Europapokal sind Schätzwerte). Sie altern mit den Saisons und werden nach rund 15 Jahren durch Nachfolger ersetzt. Deine eigenen Spieler können weiterhin gewinnen, müssen sich aber gegen die Weltspitze durchsetzen." },
   { build: 216, titel: "Marktwerte: Topstars werden teurer", text: "Neue Marktwert-Formel für Bundesliga und 2. Liga: Der Wert wächst mit jedem Ratingpunkt um einen festen Prozentsatz. Ein Rating-80-Spieler kostet in der Bundesliga rund 8 Mio €, bei Rating 90 rund 24 Mio €, ein Weltstar (99) rund 65 Mio €. Das gilt für Käufe wie Verkäufe, Leihgebühren und Angebote. Jüngere Spieler mit hohem Potenzial sind bis 60 % teurer, ältere Spieler verlieren schrittweise an Wert (ab 33 Jahren nur noch 40 %). Die unteren Ligen bleiben vorerst auf der bisherigen Skala (abgestimmt auf das Startkapital); der Vereinswert für Investoren ist unverändert." },
   { build: 215, titel: "Länderspiele: Nationalität, Einsatz, Reisemüdigkeit", text: "Die Einberufung hängt jetzt von der Nationalität ab: je stärker die Nation, desto höher die Hürde (Deutschland etwa Rating 74), schwächere Nationen berufen schon Spieler mit tieferem Rating ein. Ob der Spieler wirklich spielt, wird gewürfelt; wer gespielt hat, hat ein höheres Verletzungsrisiko als ein Ersatzspieler (Herbstfenster mit zwei Spielen höher als die kurzen Fenster). Nach der Rückkehr sind Spieler müde: Europa −4, Afrika −8, Übersee −14 Frische (ohne Einsatz 60 %)." },
   { build: 214, titel: "DFB-Pokal: Ticket-Teilung und Verlängerung", text: "Die Ticketeinnahmen eines Pokalspiels werden wie im echten DFB-Pokal zwischen Heim- und Gastverein geteilt (hälftig, der genaue Schlüssel ist geschätzt): Als Gastgeber behältst du die Hälfte, als Gast bekommst du die Hälfte der Heimeinnahmen des Gegners. Im Finale auf neutralem Platz gibt es weiterhin keine Ticketeinnahmen. Eine Verlängerung kostet jetzt mehr Kraft (+33 % Belastung) und erhöht das Verletzungsrisiko leicht." },
@@ -24011,13 +24099,12 @@ function GameScreen({ profile, careerState, setCareerState, onProfileUpdate, spe
     // abgesichert wie beim Cheftrainer — ein Fehler hier darf nie den ganzen Saisonübergang crashen.
     if (managerAufgestiegen) {
       try {
-        const [neuLo, neuHi] = TRAINERLOHN_BEREICH[neueManagerDivIdFuerVorschlaege] || TRAINERLOHN_BEREICH.OL;
-        const coLo = neuLo * CO_TRAINER_ANTEIL, coHi = neuHi * CO_TRAINER_ANTEIL;
+        const [rMin, rMax] = PERSONAL_RATING_BEREICH[neueManagerDivIdFuerVorschlaege] || PERSONAL_RATING_BEREICH.OL;
         STAB_ROLLEN.forEach(r => {
           const mitglied = stabNeu[r.id];
           if (!mitglied) return;
-          const frakt = Math.max(0, Math.min(1, ((mitglied.rating || 50) - 30) / (90 - 30)));
-          const neuesGehalt = Math.round((coLo + Math.pow(frakt, 1.3) * (coHi - coLo)) / 250) * 250;
+          const frakt = Math.max(0, Math.min(1, ((mitglied.rating || 50) - rMin) / (rMax - rMin)));
+          const neuesGehalt = stabJahresgehalt(r.id, neueManagerDivIdFuerVorschlaege, frakt);
           const bisherigesGehalt = mitglied.jahresgehalt || 0;
           stabNeu[r.id] = { ...mitglied, jahresgehalt: Math.max(bisherigesGehalt, neuesGehalt) };
         });
